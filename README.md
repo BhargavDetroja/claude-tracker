@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="public/icon.png" width="120" alt="Claude Tracker">
+  <img src="assets/icon.png" width="120" alt="Claude Tracker">
 </p>
 
 <h1 align="center">Claude Tracker</h1>
@@ -12,11 +12,11 @@
 <p align="center">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-C96442">
   <img alt="Platform: macOS" src="https://img.shields.io/badge/platform-macOS-1A1A18">
-  <img alt="Built with Laravel and NativePHP" src="https://img.shields.io/badge/built%20with-Laravel%20%2B%20NativePHP-6F6B62">
+  <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-6F6B62">
 </p>
 
 <p align="center">
-  <img src="public/screenshot.png" width="330" alt="The Claude Tracker panel showing 62 percent of the session spent, with the mascot filled from his feet to his shoulders.">
+  <img src="assets/screenshot.png" width="330" alt="The Claude Tracker panel showing 62 percent of the session spent, with the mascot filled from his feet to his shoulders.">
 </p>
 
 A small macOS menu bar app that shows how much of your Claude Code session and
@@ -76,8 +76,8 @@ project's anywhere in the path. Two short files do all of it:
 
 | File | What it does |
 | --- | --- |
-| [`ClaudeCredentialStore`](app/Services/ClaudeCredentialStore.php) | Reads the token from the Keychain and checks it has not expired |
-| [`ClaudeUsageClient`](app/Services/ClaudeUsageClient.php) | Makes the one request and parses the response defensively |
+| [`credentials.rs`](src/credentials.rs) | Reads the token from the Keychain and checks it has not expired |
+| [`client.rs`](src/client.rs) | Makes the one request and parses the response defensively |
 
 Read them before you run this. They are the point.
 
@@ -89,16 +89,10 @@ Read them before you run this. They are the point.
 | --- | --- |
 | **macOS** | The credential read uses the macOS Keychain and the icon is a macOS template image |
 | **[Claude Code](https://claude.com/claude-code)** | Installed and signed in. The app has no login of its own, it borrows the credentials Claude Code already stored |
-| **PHP 8.3+** | With the `gd` extension, used to draw the menu bar icon |
-| **Composer** | |
-| **Node 18+ and npm** | Used by NativePHP to package the Electron app |
+| **[Rust](https://rustup.rs)** | Stable toolchain, only needed to build |
+| **Xcode Command Line Tools** | `xcode-select --install` |
 
-Check your PHP is suitable:
-
-```bash
-php -v                    # 8.3 or newer
-php -m | grep -x gd       # should print: gd
-```
+The built app needs nothing else. It uses the WebKit that ships with macOS.
 
 ---
 
@@ -111,44 +105,30 @@ minute and produces an app macOS opens without any warning.
 git clone https://github.com/BhargavDetroja/claude-tracker.git
 cd claude-tracker
 
-composer setup
+scripts/build-app.sh
 ```
 
-`composer setup` runs the whole first time setup for you:
+The finished app is about 1.5 MB and is written to:
 
-1. `composer install` — PHP dependencies
-2. copies `.env.example` to `.env` if you do not have one
-3. `php artisan key:generate` — application key
-4. `php artisan migrate --force` — the local SQLite database
+```
+dist/
+├── Claude Tracker.app
+└── Claude Tracker-1.0.0-aarch64.dmg
+```
 
-There is no front end build step. The panel is a single self contained Blade
-view with its own styles, so there is no bundler in this project. NativePHP
-handles the Electron side's own dependencies during `native:build`.
-
-Then build the desktop app:
+To build for an Intel Mac:
 
 ```bash
-php artisan native:build
-```
-
-The finished app is written to:
-
-```
-nativephp/electron/dist/
-├── mac-arm64/Claude Tracker.app      # Apple silicon
-├── mac/Claude Tracker.app            # Intel
-└── Claude Tracker-1.0.0-arm64.dmg
+rustup target add x86_64-apple-darwin
+scripts/build-app.sh x86_64-apple-darwin
 ```
 
 Drag `Claude Tracker.app` into your Applications folder and open it. It appears
 in the menu bar, not the Dock. The first poll happens immediately, and macOS
-will ask once for permission to read the Keychain entry.
+may ask for permission to read the Keychain entry.
 
-To run it straight from source while you work on it:
-
-```bash
-php artisan native:serve
-```
+The build leaves a cache of a few hundred MB in `target/`. Run `cargo clean`
+to reclaim it; `dist/` is not touched.
 
 ---
 
@@ -177,8 +157,9 @@ dialog for something that reads your Keychain.
 
 ## Configuration
 
-Everything lives in [`config/claude.php`](config/claude.php) and can be
-overridden from `.env`.
+The defaults live in [`src/config.rs`](src/config.rs). Override them with
+environment variables, or with `KEY=value` lines in
+`~/Library/Application Support/claude-tracker/.env`, then restart the app.
 
 | Setting | Environment variable | Default |
 | --- | --- | --- |
@@ -187,45 +168,29 @@ overridden from `.env`.
 | Beta header | `CLAUDE_OAUTH_BETA` | `oauth-2025-04-20` |
 | Request timeout, seconds | `CLAUDE_REQUEST_TIMEOUT` | `10` |
 | Which window drives the icon | `CLAUDE_MENU_BAR_METRIC` | `five_hour` |
-| Generated icon cache | `CLAUDE_ICON_PATH` | `storage/app/menubar` |
+| Polling interval, seconds (minimum 15) | `CLAUDE_POLL_INTERVAL` | `60` |
+| Skip a check if the reading is younger than | `CLAUDE_STALE_AFTER` | `45` |
 
 `CLAUDE_MENU_BAR_METRIC` accepts `five_hour`, `seven_day` or `highest`. Use
 `highest` if you would rather the icon always show whichever limit is closest.
-
-**Polling interval.** The schedule is one line in
-[`routes/console.php`](routes/console.php). It runs every minute by default.
-`everyThirtySeconds()` also works, at the cost of one long lived PHP process,
-because Laravel keeps the scheduler alive for the whole minute to service sub
-minute tasks.
 
 ---
 
 ## How it works
 
-A supervised background process, `claude:watch`, checks once a minute. It:
+A background thread checks once a minute. It:
 
 1. Reads the OAuth token from the Keychain under `Claude Code-credentials`.
 2. Asks Anthropic for your usage, using the same endpoint Claude Code calls for
    its own usage display.
-3. Caches the reading, repaints the menu bar icon and label, and pushes the new
-   figures to any open panel over IPC.
+3. Stores the reading, repaints the menu bar icon and label, and pushes the new
+   figures to the panel.
 
-The panel also re reads the local cache every fifteen seconds while it is open,
-so it stays current even if an IPC message is missed. That read never leaves
-your machine.
+The panel also re reads the stored reading every fifteen seconds while it is
+open. That read never leaves your machine.
 
-### Why a child process rather than the scheduler
-
-NativePHP drives Laravel's scheduler from a timer in Electron's main process.
-For a menu bar app with no visible window that timer is a poor bet: macOS App
-Nap is free to throttle it, and NativePHP deliberately stops the scheduler when
-the machine sleeps, restarting it only if the resume event arrives cleanly.
-
-`claude:watch` runs as a persistent child process instead. It is not the UI
-process, so App Nap does not target it, a sleeping machine simply pauses it,
-and NativePHP restarts it if it ever dies. The scheduler still runs alongside as
-a fallback, and both call `pollIfStale()`, so whichever fires first does the
-work and the other backs off rather than doubling the requests to Anthropic.
+The app opts out of macOS App Nap, so the timer is not throttled while there is
+no window on screen.
 
 ### About that endpoint
 
@@ -243,54 +208,40 @@ that reports zero.
 ## The icon
 
 The character is defined once, as a grid of characters in
-[`PixelMascot`](app/Services/PixelMascot.php):
+[`mascot.rs`](src/mascot.rs):
 
 ```
-'...BBBBBBBBBB...',
-'...BEEBBBBEEB...',   B = body, E = eye, . = empty
-'.BBBBBBBBBBBBBB.',
-'...BB.BB.BB.BB..',
+"...BBBBBBBBBB...",
+"...BEEBBBBEEB...",   B = body, E = eye, . = empty
+".BBBBBBBBBBBBBB.",
+"...BB.BB.BB.BB..",
 ```
 
-That one grid is rasterised three ways, so the icon and the panel can never
-disagree:
+That one grid draws both the menu bar icon (a macOS *template image*, so macOS
+tints it to match a light or dark menu bar) and the panel's SVG, so the two can
+never disagree. He fills from his feet up as the session is spent.
 
-- **The menu bar icon**, drawn to PNG by
-  [`MenuBarIconRenderer`](app/Services/MenuBarIconRenderer.php) as a macOS
-  *template image*, meaning it carries only alpha and macOS tints it to match a
-  light or dark menu bar. Pixel art is deliberate here: every cell lands on a
-  whole device pixel, so nothing blurs at 16pt the way an antialiased vector
-  does. He fills from his feet up as the session is spent.
-- **The panel**, as SVG rectangles from the same grid.
-- **The app icon**, `public/icon.png`, at 1024 x 1024 with the macOS safe area.
-
-To change the character, edit the grid and bump `RENDER_VERSION` in
-`MenuBarIconRenderer` so cached icons regenerate.
-
-The app icon is copied into the build from `public/icon.png`. Replace that file
-to change it.
+The app icon is made from `assets/icon.png` at build time. Replace that file to
+change it.
 
 ---
 
 ## Project layout
 
 ```
-app/
-├── Console/Commands/PollClaudeUsage.php   the scheduled command
-├── Events/UsageUpdated.php                broadcast to the panel over IPC
-├── Http/Controllers/DropdownController.php
-├── Providers/NativeAppServiceProvider.php menu bar wiring
-└── Services/
-    ├── ClaudeCredentialStore.php          reads the Keychain
-    ├── ClaudeUsageClient.php              calls the usage endpoint
-    ├── UsageSnapshot.php                  immutable reading, defensive parsing
-    ├── UsagePoller.php                    poll, cache, repaint, broadcast
-    ├── PixelMascot.php                    the character grid
-    └── MenuBarIconRenderer.php            grid to template PNG
+src/
+├── main.rs          entry point and the `poll` command
+├── app.rs           menu bar item and panel window
+├── client.rs        calls the usage endpoint
+├── credentials.rs   reads the Keychain
+├── snapshot.rs      immutable reading, defensive parsing
+├── poller.rs        poll, store, keep the last good reading
+├── mascot.rs        the character grid and menu bar image
+├── config.rs        settings
+└── error.rs         messages shown when a check fails
 
-resources/views/dropdown.blade.php         the panel
-routes/console.php                         the schedule
-config/claude.php                          settings
+assets/panel.html    the panel
+scripts/build-app.sh makes the .app and .dmg
 ```
 
 ---
@@ -298,17 +249,11 @@ config/claude.php                          settings
 ## Development
 
 ```bash
-php artisan test            # the suite
-vendor/bin/pint             # formatting
-composer dev                # run the desktop app from source
-php artisan native:serve    # the same thing, spelled out
-
-php artisan claude:poll-usage   # one poll, straight from the terminal
+cargo test                # the suite
+cargo fmt                 # formatting
+cargo run                 # run the menu bar app from source
+cargo run -- poll         # one poll, straight from the terminal
 ```
-
-`claude:poll-usage` works outside the desktop app too. The menu bar calls are
-guarded, so running it in a plain terminal prints your usage and skips the
-repaint.
 
 ---
 
@@ -318,23 +263,12 @@ repaint.
 are signed in. The entry only exists once you have.
 
 **The figures never change.** Check the app is actually running, then look at
-`~/Library/Application Support/claude-tracker/storage/logs/`. An `HTTP 429` in
-there means Anthropic rate limited the request, usually because several copies
-were polling at once.
+`~/Library/Application Support/claude-tracker/claude-tracker.log`. An `HTTP 429`
+in there means Anthropic rate limited the request, usually because several
+copies were polling at once.
 
 **macOS reports the app as damaged.** Rebuild it. This happens when something
 writes inside a signed `.app` bundle after it was signed.
-
-**`Error: Electron uninstall` when running `native:serve` or `native:build`.**
-Electron downloads its binary in a postinstall script, and this project's root
-`.npmrc` sets `ignore-scripts=true`. If that ever leaks into the Electron
-folder, npm installs the package without its binary. Fix it with:
-
-```bash
-cd nativephp/electron && node node_modules/electron/install.js
-```
-
-`nativephp/electron/.npmrc` sets `ignore-scripts=false` to prevent this.
 
 **Nothing appears in the menu bar.** The app has no Dock icon by design. Look at
 the right hand end of the menu bar.
@@ -347,7 +281,7 @@ Issues and pull requests are welcome. Please run the suite and the formatter
 before opening one:
 
 ```bash
-php artisan test && vendor/bin/pint
+cargo test && cargo fmt
 ```
 
 If you are changing anything that touches the token, say so plainly in the pull
