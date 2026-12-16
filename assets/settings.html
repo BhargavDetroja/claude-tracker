@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Claude Tracker Settings</title>
+
+    <style>
+        :root {
+            --bg: #F0EEE6;
+            --card: #FFFFFF;
+            --ink: #1A1A18;
+            --muted: #6F6B62;
+            --line: rgba(0, 0, 0, .10);
+            --accent: #C96442;
+        }
+
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #1C1C1A;
+                --card: #272724;
+                --ink: #F2F0EA;
+                --muted: #9A958A;
+                --line: rgba(255, 255, 255, .12);
+            }
+        }
+
+        * { box-sizing: border-box; }
+
+        body {
+            margin: 0; padding: 16px 18px 20px;
+            background: var(--bg); color: var(--ink);
+            font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+            -webkit-font-smoothing: antialiased;
+            user-select: none; cursor: default;
+        }
+
+        h2 {
+            margin: 14px 2px 6px; font-size: 11px; font-weight: 600; color: var(--muted);
+            text-transform: uppercase; letter-spacing: .05em;
+        }
+
+        .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+
+        button {
+            font: inherit; color: var(--ink); background: transparent;
+            border: 1px solid var(--line); border-radius: 7px; padding: 4px 11px; cursor: pointer;
+        }
+        button:hover { border-color: var(--accent); }
+
+        .preview { display: flex; justify-content: space-around; text-align: center; }
+        .preview svg { width: 74px; height: 67px; display: block; margin: 0 auto; }
+        .preview span { font-size: 11px; color: var(--muted); }
+
+        .modes { display: flex; gap: 8px; }
+        .modes button { flex: 1; padding: 7px; }
+
+        .tiles { display: flex; flex-wrap: wrap; gap: 8px; }
+        .tiles button { width: 79px; padding: 6px 4px 4px; font-size: 11px; }
+        .tiles svg { width: 48px; height: 44px; display: block; margin: 0 auto 2px; }
+        .tiles span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+        .swatches { display: flex; gap: 12px; align-items: center; }
+        .swatches button { width: 28px; height: 28px; padding: 0; border-radius: 50%; border: 0; }
+
+        button[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+        .swatches button[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--ink); }
+
+        .rows { padding: 0 12px; }
+        .row { display: flex; align-items: center; gap: 12px; padding: 9px 0; }
+        .row + .row { border-top: 1px solid var(--line); }
+        .row .words { flex: 1; min-width: 0; }
+        .row small[hidden] { display: none; }
+        .row small { display: block; color: var(--muted); font-size: 11px; line-height: 1.35; }
+        .row small button { padding: 0 6px; font-size: 11px; }
+
+        input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); margin: 0; }
+
+        .note {
+            margin-top: 12px; padding: 9px 11px; border-radius: 8px;
+            border: 1px solid var(--accent); overflow-wrap: anywhere; white-space: pre-line;
+        }
+        .note:empty { display: none; }
+
+        /* Two columns, so nothing needs scrolling at the usual size. */
+        .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 18px; align-items: start; }
+        .columns h2:first-child { margin-top: 0; }
+        @media (max-width: 620px) { .columns { grid-template-columns: minmax(0, 1fr); } }
+
+        footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
+        footer span { flex: 1; color: var(--muted); font-size: 11px; }
+    </style>
+</head>
+<body>
+    <div class="columns">
+    <div>
+    <h2>Preview</h2>
+    <div class="card preview" id="preview"></div>
+
+    <h2>Show as</h2>
+    <div class="modes">
+        <button type="button" data-mode="menu_bar">Menu bar</button>
+        <button type="button" data-mode="widget">Floating widget</button>
+    </div>
+
+    <h2>Mascot</h2>
+    <div class="card">
+        <div class="tiles" id="mascots"></div>
+        <div style="margin-top: 8px"><button type="button" data-do="drawings">Draw your own…</button></div>
+    </div>
+
+    <h2>Outfit</h2>
+    <div class="card tiles" id="outfits"></div>
+
+    </div>
+    <div>
+    <h2>Colour</h2>
+    <div class="card swatches" id="colours"></div>
+
+    <h2>Behaviour</h2>
+    <div class="card rows">
+        <label class="row">
+            <span class="words">Silly moments<small>Coffee, a dance or a nap when nothing is going on.</small></span>
+            <input type="checkbox" data-set="silly">
+        </label>
+        <label class="row">
+            <span class="words">Connect to Claude Code<small>The mascot shows what Claude is doing. Adds hooks to your Claude Code settings.</small>
+                <small id="outdated" hidden>Helper mascots for sub-agents need an update.
+                    <button type="button" data-do="update_hooks">Update</button></small></span>
+            <input type="checkbox" data-set="connect">
+        </label>
+        <label class="row">
+            <span class="words">Sound when a task finishes</span>
+            <input type="checkbox" data-set="sound">
+        </label>
+        <label class="row">
+            <span class="words">Notifications<small>At 75% and 90%, on reset, and when Claude is waiting.
+                None arriving? <button type="button" data-do="notification_settings">Open System Settings</button></small></span>
+            <input type="checkbox" data-set="notifications">
+        </label>
+        <label class="row">
+            <span class="words">Start at login</span>
+            <input type="checkbox" data-set="login">
+        </label>
+    </div>
+
+    <div class="note" id="note" role="status"></div>
+
+    <footer>
+        <span id="version"></span>
+        <button type="button" data-do="download" id="download" hidden>Download</button>
+        <button type="button" data-do="refresh">Refresh usage</button>
+        <button type="button" data-do="updates">Check for updates</button>
+    </footer>
+    </div>
+    </div>
+
+
+    <script>
+        const tell = (what, value) => window.ipc.postMessage(JSON.stringify({ what, value }));
+        const byId = (id) => document.getElementById(id);
+
+        /* Pictures are drawn by the app from numbers and colours only. Names
+           come from your files, so they are only ever set as text. */
+        function tile(picture, label, pressed, choose) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.innerHTML = picture;
+            button.setAttribute('aria-pressed', pressed);
+            const words = document.createElement('span');
+            words.textContent = label;
+            button.append(words);
+            button.title = label;
+            button.addEventListener('click', choose);
+
+            return button;
+        }
+
+        /** Called by the app with everything on show, after every change. */
+        function show(state) {
+            byId('preview').replaceChildren(...state.preview.map((pose) => {
+                const box = document.createElement('div');
+                box.innerHTML = pose.picture;
+                const name = document.createElement('span');
+                name.textContent = pose.name;
+                box.append(name);
+
+                return box;
+            }));
+
+            for (const [kind, plural] of [['mascot', 'mascots'], ['outfit', 'outfits']]) {
+                byId(plural).replaceChildren(...state[plural].map((one) =>
+                    tile(one.picture, one.label, one.id === state[kind], () => tell(kind, one.id))));
+            }
+
+            byId('colours').replaceChildren(...state.colours.map((one) => {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.style.background = one.hex;
+                button.title = one.label;
+                button.setAttribute('aria-label', one.label);
+                button.setAttribute('aria-pressed', one.id === state.colour);
+                button.addEventListener('click', () => tell('colour', one.id));
+
+                return button;
+            }));
+
+            document.querySelectorAll('[data-mode]').forEach((button) => {
+                button.setAttribute('aria-pressed', button.dataset.mode === state.mode);
+            });
+            document.querySelectorAll('[data-set]').forEach((box) => {
+                box.checked = state.on[box.dataset.set];
+                box.disabled = state.unavailable.includes(box.dataset.set);
+            });
+
+            byId('note').textContent = state.note;
+            byId('version').textContent = 'Version ' + state.version;
+            byId('download').hidden = !state.download;
+            byId('outdated').hidden = !state.outdated;
+        }
+
+        document.querySelectorAll('[data-mode]').forEach((button) => {
+            button.addEventListener('click', () => tell('mode', button.dataset.mode));
+        });
+        document.querySelectorAll('[data-set]').forEach((box) => {
+            box.addEventListener('change', () => tell(box.dataset.set, box.checked));
+        });
+        document.querySelectorAll('[data-do]').forEach((button) => {
+            button.addEventListener('click', () => tell(button.dataset.do, null));
+        });
+        document.addEventListener('contextmenu', (event) => event.preventDefault());
+
+        show(__STATE__);
+    </script>
+</body>
+</html>

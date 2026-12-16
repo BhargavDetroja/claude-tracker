@@ -2,15 +2,27 @@
 //!
 //! `claude-tracker` runs the menu bar app.
 //! `claude-tracker poll [--if-stale=SECONDS]` prints one reading and exits.
+//! `claude-tracker hook` is run by Claude Code to say what it is doing.
 
+mod activity;
+mod alerts;
 mod app;
+mod bubble;
 mod client;
 mod config;
+mod connect;
 mod credentials;
+mod crew;
 mod error;
+mod forecast;
+mod login;
 mod mascot;
 mod poller;
+mod prefs;
+mod settings;
 mod snapshot;
+mod system;
+mod updates;
 mod widget;
 
 use config::{data_dir, Config};
@@ -19,9 +31,16 @@ use snapshot::format_percent;
 
 fn main() {
     let mut arguments = std::env::args().skip(1);
+    let command = arguments.next();
+
+    // Run many times a minute by Claude Code, so it does as little as possible.
+    if command.as_deref() == Some("hook") {
+        return activity::hook(&data_dir());
+    }
+
     let config = Config::load();
 
-    if arguments.next().as_deref() != Some("poll") {
+    if command.as_deref() != Some("poll") {
         return app::run(config);
     }
 

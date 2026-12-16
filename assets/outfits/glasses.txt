@@ -1,0 +1,7 @@
+name = Sunglasses
+top = 4
+K = #111111
+W = #8A8A8A
+
+....WKKKKWKK....
+....KKK..KKK....

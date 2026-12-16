@@ -1,32 +1,44 @@
 //! The app shows itself one of two ways: a menu bar item with a panel that drops
 //! out of it, or a floating widget. There is no main window and no Dock icon.
 
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSEvent, NSMenu, NSScreen, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
+    NSEvent, NSMenu, NSScreen, NSSound, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
 };
 use objc2_foundation::{NSActivityOptions, NSPoint, NSProcessInfo, NSString};
+use serde_json::{json, Value};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::macos::{
     ActivationPolicy, EventLoopExtMacOS, WindowBuilderExtMacOS, WindowExtMacOS,
 };
 use tao::window::{Window, WindowBuilder};
-use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use wry::{WebView, WebViewBuilder};
 
+use crate::activity::{self, Activity, Report, Tracker};
+use crate::alerts::{self, Alerts};
 use crate::client;
 use crate::config::{data_dir, Config, ICON_BUCKET};
-use crate::mascot;
-use crate::poller::Poller;
+use crate::connect;
+use crate::error::Unavailable;
+use crate::login;
+use crate::mascot::{self, Eyes, Look, Mascot, Mood, Outfit, Palette};
+use crate::poller::{log, Poller};
+use crate::prefs;
+use crate::settings::{self, SettingsWindow};
 use crate::snapshot::Snapshot;
+use crate::system;
+use crate::updates;
 use crate::widget::Widget;
 
 const WIDTH: f64 = 340.0;
@@ -39,13 +51,374 @@ const BLUR_DELAY: Duration = Duration::from_millis(100);
 /// How often the floating widget animates and looks for the mouse.
 const WIDGET_TICK: Duration = Duration::from_millis(100);
 
+/// How often to look at what Claude Code is doing.
+const ACTIVITY_TICK: Duration = Duration::from_millis(400);
+
 enum AppEvent {
     Tray(TrayIconEvent),
     Menu(MenuEvent),
     /// A message from the panel.
     Panel(String),
+    /// A message from the Settings window.
+    Settings(String),
     /// A finished poll; true when the Refresh button asked for it.
     Usage(Snapshot, bool),
+    /// Claude Code has started or finished doing something.
+    Activity(Report),
+    /// The answer to "Check for updates".
+    Updates(updates::Answer),
+}
+
+/// The menu, shared by the menu bar item and the widget. Everything else is in
+/// the Settings window.
+struct Shortcuts {
+    menu: Menu,
+    /// Moves between the menu bar and the widget.
+    switch: MenuItem,
+}
+
+impl Shortcuts {
+    fn new(floating: bool) -> Self {
+        let menu = Menu::new();
+        let switch = MenuItem::with_id("switch", switch_label(floating), true, None);
+
+        menu.append_items(&[
+            &switch,
+            &MenuItem::with_id("settings", "Settings…", true, None),
+            &MenuItem::with_id("quit", "Quit Claude Tracker", true, None),
+        ])
+        .expect("could not create the menu");
+
+        Self { menu, switch }
+    }
+}
+
+fn switch_label(floating: bool) -> &'static str {
+    if floating {
+        "Show in menu bar"
+    } else {
+        "Show as floating widget"
+    }
+}
+
+struct App {
+    config: Config,
+    proxy: EventLoopProxy<AppEvent>,
+    refresh: Sender<()>,
+    poller: Poller,
+    alerting: Alerts,
+    claude_settings: PathBuf,
+    wardrobe: PathBuf,
+    mascots: Vec<Mascot>,
+    outfits: Vec<Outfit>,
+    look: Look,
+    activity: Option<Activity>,
+    /// The panel that drops from the menu bar item.
+    window: Window,
+    webview: WebView,
+    tray: Option<TrayIcon>,
+    widget: Option<Widget>,
+    shortcuts: Option<Shortcuts>,
+    settings: Option<SettingsWindow>,
+    /// The outcome of the last thing asked for in Settings.
+    note: String,
+    download: Option<String>,
+}
+
+impl App {
+    /// The status item can only be made once the app is running.
+    fn start(&mut self, mtm: MainThreadMarker) {
+        let snapshot = self.poller.current();
+        let widget = Widget::new(mtm, data_dir(), snapshot.clone(), self.look.clone());
+
+        login::repair();
+        if let Some(app) = login::executable() {
+            connect::repair(&self.claude_settings, &app);
+        }
+        if self.alerting.enabled() {
+            alerts::request_permission(false);
+        }
+
+        let shortcuts = Shortcuts::new(widget.is_visible());
+        let tray = build_tray(&self.config, &snapshot, &self.look, &shortcuts.menu);
+        let _ = tray.set_visible(!widget.is_visible());
+        // SAFETY: muda's NSMenu, kept alive by `shortcuts`.
+        widget.set_menu(unsafe { &*shortcuts.menu.ns_menu().cast::<NSMenu>() });
+
+        self.tray = Some(tray);
+        self.widget = Some(widget);
+        self.shortcuts = Some(shortcuts);
+    }
+
+    fn floating(&self) -> bool {
+        self.widget.as_ref().is_some_and(Widget::is_visible)
+    }
+
+    fn set_floating(&mut self, floating: bool) {
+        if let (Some(tray), Some(widget), Some(shortcuts)) =
+            (&self.tray, self.widget.as_mut(), &self.shortcuts)
+        {
+            shortcuts.switch.set_text(switch_label(floating));
+            widget.set_visible(floating);
+            let _ = tray.set_visible(!floating);
+
+            if floating {
+                self.window.set_visible(false);
+            }
+        }
+
+        self.paint();
+    }
+
+    fn paint(&self) {
+        if let Some(tray) = self.tray.as_ref().filter(|_| !self.floating()) {
+            paint(
+                tray,
+                &self.config,
+                &self.poller.current(),
+                &self.look,
+                self.activity.as_ref(),
+            );
+        }
+    }
+
+    /// Pass a new look to everything that draws him.
+    fn dressed(&mut self) {
+        dress(&self.webview, &self.look);
+
+        if let Some(widget) = self.widget.as_mut() {
+            widget.set_look(self.look.clone());
+        }
+
+        self.paint();
+    }
+
+    fn reload_panel(&self) {
+        let html = panel_html(
+            &self.poller.current(),
+            &self.look,
+            &self.outfits,
+            self.activity.as_ref(),
+        );
+        let _ = self.webview.load_html(&html);
+    }
+
+    /// Pick up drawings added since the last look.
+    fn read_wardrobe(&mut self) {
+        let dir = data_dir();
+        let outfits = mascot::outfits(&self.wardrobe, |why| log(&dir, &why));
+        let mascots = mascot::mascots(&self.wardrobe, |why| log(&dir, &why));
+        let look = saved_look(&prefs::load(&dir), &mascots, &outfits);
+        let changed = outfits != self.outfits || mascots != self.mascots;
+
+        self.outfits = outfits;
+        self.mascots = mascots;
+        self.look = look;
+
+        if changed {
+            self.reload_panel();
+            self.dressed();
+        }
+    }
+
+    fn settings_state(&self) -> settings::State<'_> {
+        settings::State {
+            floating: self.floating(),
+            look: &self.look,
+            mascots: &self.mascots,
+            outfits: &self.outfits,
+            connected: connect::is_connected(&self.claude_settings),
+            outdated: connect::is_connected(&self.claude_settings)
+                && !connect::is_current(&self.claude_settings),
+            sound: prefs::load(&data_dir())["sound"] == true,
+            notifications: self.alerting.enabled(),
+            login: login::is_enabled(),
+            bundled: login::executable().is_some(),
+            note: &self.note,
+            download: self.download.is_some(),
+            version: updates::current(),
+        }
+    }
+
+    fn show_settings(&self) {
+        if let Some(settings) = &self.settings {
+            settings.show(&self.settings_state());
+        }
+    }
+
+    fn open_settings(&mut self, target: &EventLoopWindowTarget<AppEvent>) {
+        self.window.set_visible(false);
+        self.read_wardrobe();
+
+        if let Some(settings) = &self.settings {
+            settings.focus();
+            self.show_settings();
+            return;
+        }
+
+        self.note.clear();
+        let proxy = self.proxy.clone();
+        let opened = SettingsWindow::open(target, &self.settings_state(), move |message| {
+            let _ = proxy.send_event(AppEvent::Settings(message));
+        });
+
+        if opened.is_none() {
+            log(&data_dir(), "Could not open the Settings window.");
+        }
+        self.settings = opened;
+    }
+
+    /// Something was changed or asked for in the Settings window.
+    fn change(&mut self, message: &str) {
+        let Ok(message) = serde_json::from_str::<Value>(message) else {
+            return;
+        };
+        let what = message["what"].as_str().unwrap_or_default();
+        let id = message["value"].as_str().unwrap_or_default();
+        let on = message["value"] == true;
+        let dir = data_dir();
+        self.note.clear();
+
+        match what {
+            "mode" => self.set_floating(id == "widget"),
+            "mascot" => {
+                if let Some(mascot) = self.mascots.iter().find(|mascot| mascot.id == id) {
+                    self.look.mascot = mascot.clone();
+                    prefs::set(&dir, "mascot", id);
+                    self.reload_panel();
+                    self.dressed();
+                }
+            }
+            "outfit" => {
+                if let Some(outfit) = self.outfits.iter().find(|outfit| outfit.id == id) {
+                    self.look.outfit = outfit.clone();
+                    prefs::set(&dir, "outfit", id);
+                    self.dressed();
+                }
+            }
+            "colour" => {
+                self.look.palette = Palette::from_id(id);
+                prefs::set(&dir, "colour", self.look.palette.id);
+                self.dressed();
+            }
+            "silly" => {
+                self.look.silly = on;
+                prefs::set(&dir, "silly", on);
+                self.dressed();
+            }
+            "connect" => self.note = set_connected(&self.claude_settings, on),
+            "update_hooks" => self.note = set_connected(&self.claude_settings, true),
+            "sound" => {
+                prefs::set(&dir, "sound", on);
+
+                if on {
+                    chime();
+                }
+            }
+            "notifications" => {
+                self.alerting.set_enabled(on);
+
+                if on {
+                    alerts::request_permission(true);
+                    // Proof that they arrive, or a line in the log if not.
+                    alerts::deliver(&alerts::Alert {
+                        id: "enabled",
+                        title: "Claude Tracker".to_string(),
+                        body: "Notifications are on.".to_string(),
+                    });
+                }
+            }
+            "login" => {
+                if let Err(error) = login::set(on) {
+                    self.note = format!("Could not set start at login: {error}");
+                }
+            }
+            "drawings" => {
+                if let Err(error) = mascot::prepare_wardrobe(&self.wardrobe) {
+                    self.note = format!("Could not make the drawings folder: {error}");
+                } else {
+                    system::open(&self.wardrobe);
+                    self.note =
+                        "After adding a file, choose Settings… again to see it.".to_string();
+                }
+            }
+            "notification_settings" => system::open(system::NOTIFICATION_SETTINGS),
+            "refresh" => {
+                let _ = self.refresh.send(());
+                self.note = "Checking your usage…".to_string();
+            }
+            "updates" => {
+                self.note = "Checking for updates…".to_string();
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    let _ = proxy.send_event(AppEvent::Updates(updates::check()));
+                });
+            }
+            "download" => {
+                if let Some(page) = &self.download {
+                    system::open(page);
+                }
+            }
+            _ => {}
+        }
+
+        self.show_settings();
+    }
+
+    fn update_answer(&mut self, answer: updates::Answer) {
+        self.download = None;
+        self.note = match answer {
+            updates::Answer::Newer { version, page } => {
+                self.download = Some(page);
+                format!("Version {version} is available.")
+            }
+            updates::Answer::UpToDate => "You have the latest version.".to_string(),
+            updates::Answer::Unknown(why) => why,
+        };
+        self.show_settings();
+    }
+
+    fn usage(&mut self, snapshot: Snapshot, refreshed: bool) {
+        for alert in self.alerting.check(&snapshot, Utc::now()) {
+            alerts::deliver(&alert);
+        }
+
+        send(&self.webview, &snapshot, refreshed);
+        self.paint();
+
+        if refreshed && self.note.starts_with("Checking your usage") {
+            self.note = snapshot
+                .error
+                .clone()
+                .unwrap_or_else(|| "Usage is up to date.".to_string());
+            self.show_settings();
+        }
+        if let Some(widget) = self.widget.as_mut() {
+            widget.update(snapshot);
+        }
+    }
+
+    fn activity(&mut self, report: Report) {
+        if report.finished && prefs::load(&data_dir())["sound"] == true {
+            chime();
+        }
+
+        if let Some(body) = report.waiting.filter(|_| self.alerting.enabled()) {
+            alerts::deliver(&alerts::Alert {
+                id: "waiting",
+                title: "Claude is waiting for you".to_string(),
+                body,
+            });
+        }
+
+        self.activity = report.shown;
+        act(&self.webview, self.activity.as_ref());
+        self.paint();
+
+        if let Some(widget) = self.widget.as_mut() {
+            widget.set_activity(self.activity.clone(), report.finished);
+        }
+    }
 }
 
 pub fn run(config: Config) {
@@ -69,8 +442,13 @@ pub fn run(config: Config) {
         &NSString::from_str("Checking Claude usage"),
     );
 
-    let poller = Poller::new(data_dir());
+    let dir = data_dir();
+    let poller = Poller::new(dir.clone());
     let first = poller.current();
+    let wardrobe = dir.join("wardrobe");
+    let outfits = mascot::outfits(&wardrobe, |why| log(&dir, &why));
+    let mascots = mascot::mascots(&wardrobe, |why| log(&dir, &why));
+    let look = saved_look(&prefs::load(&dir), &mascots, &outfits);
 
     let window = WindowBuilder::new()
         .with_title("Claude Tracker")
@@ -87,7 +465,7 @@ pub fn run(config: Config) {
 
     let panel_proxy = proxy.clone();
     let webview = WebViewBuilder::new()
-        .with_html(panel_html(&first))
+        .with_html(panel_html(&first, &look, &outfits, None))
         .with_accept_first_mouse(true)
         .with_ipc_handler(move |request| {
             let _ = panel_proxy.send_event(AppEvent::Panel(request.body().clone()));
@@ -96,98 +474,85 @@ pub fn run(config: Config) {
         .expect("could not create the panel");
 
     let (refresh, refresh_requests) = channel();
-    let mut first = Some(first);
-    let mut tray: Option<TrayIcon> = None;
+    let mut worker = Some((config.clone(), refresh_requests));
+    let mut app = App {
+        claude_settings: config.claude_config_dir.join("settings.json"),
+        config,
+        proxy,
+        refresh,
+        poller,
+        alerting: Alerts::load(dir),
+        wardrobe,
+        mascots,
+        outfits,
+        look,
+        activity: None,
+        window,
+        webview,
+        tray: None,
+        widget: None,
+        shortcuts: None,
+        settings: None,
+        note: String::new(),
+        download: None,
+    };
     let mut hide_at: Option<Instant> = None;
     // Whether the panel was open when the mouse went down on the item. Focus can
     // be lost, and the panel hidden, before the button comes back up.
     let mut was_open = false;
-    let mut worker = Some((refresh_requests, proxy));
-    let mut widget: Option<Widget> = None;
-    let mut choices: Option<Choices> = None;
     let mut next_tick = Instant::now();
-    let worker_config = config.clone();
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, target, control_flow| {
         match event {
-            // The status item can only be made once the app is running.
             Event::NewEvents(StartCause::Init) => {
-                if let (Some(snapshot), Some(mtm)) = (first.take(), MainThreadMarker::new()) {
-                    let floating = Widget::new(mtm, data_dir(), snapshot.clone());
-                    let both = Choices::new(floating.is_visible());
-                    let item = build_tray(&config, &snapshot, &both.menu);
-                    let _ = item.set_visible(!floating.is_visible());
+                if let Some((config, requests)) = worker.take() {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        app.start(mtm);
+                    }
 
-                    // SAFETY: muda's NSMenu, kept alive by `choices`.
-                    floating.set_menu(unsafe { &*both.menu.ns_menu().cast::<NSMenu>() });
-
-                    tray = Some(item);
-                    widget = Some(floating);
-                    choices = Some(both);
-                }
-                if let Some((requests, proxy)) = worker.take() {
-                    let config = worker_config.clone();
-                    thread::spawn(move || watch(config, requests, proxy));
+                    let watcher = app.proxy.clone();
+                    let poller = app.proxy.clone();
+                    thread::spawn(move || follow(watcher));
+                    thread::spawn(move || watch(config, requests, poller));
                 }
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 if hide_at.is_some_and(|at| Instant::now() >= at) {
-                    window.set_visible(false);
+                    app.window.set_visible(false);
                     hide_at = None;
                 }
-            }
-            Event::UserEvent(AppEvent::Menu(event))
-                if event.id() == "menu_bar" || event.id() == "widget" =>
-            {
-                if let (Some(choices), Some(tray), Some(widget)) =
-                    (&choices, &tray, widget.as_mut())
-                {
-                    let floating = event.id() == "widget";
-                    choices.check(floating);
-                    widget.set_visible(floating);
-                    let _ = tray.set_visible(!floating);
-
-                    if floating {
-                        window.set_visible(false);
-                    } else {
-                        paint(tray, &config, &poller.current());
-                    }
-                }
-            }
-            Event::UserEvent(AppEvent::Menu(event)) if event.id() == "refresh" => {
-                let _ = refresh.send(());
             }
             // Opening the app again brings the menu bar item back, in case the
             // widget cannot be found.
             Event::Reopen { .. } => {
-                if let (Some(choices), Some(tray), Some(widget)) =
-                    (&choices, &tray, widget.as_mut())
-                {
-                    if widget.is_visible() {
-                        choices.check(false);
-                        widget.set_visible(false);
-                        let _ = tray.set_visible(true);
-                        paint(tray, &config, &poller.current());
-                    }
+                if app.floating() {
+                    app.set_floating(false);
+                    app.show_settings();
                 }
             }
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::Focused(focused),
                 ..
-            } => {
+            } if window_id == app.window.id() => {
                 hide_at = (!focused).then(|| Instant::now() + BLUR_DELAY);
             }
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                window.set_visible(false);
+                if window_id == app.window.id() {
+                    app.window.set_visible(false);
+                } else if app.settings.as_ref().map(SettingsWindow::id) == Some(window_id) {
+                    app.settings = None;
+                }
             }
             Event::UserEvent(AppEvent::Tray(TrayIconEvent::Click {
                 button_state: MouseButtonState::Down,
                 ..
             })) => {
-                was_open = window.is_visible();
+                was_open = app.window.is_visible();
             }
             Event::UserEvent(AppEvent::Tray(TrayIconEvent::Click {
                 button,
@@ -199,42 +564,47 @@ pub fn run(config: Config) {
 
                 // A right click opens the menu, so get the panel out of the way.
                 if button != MouseButton::Left || was_open {
-                    window.set_visible(false);
+                    app.window.set_visible(false);
                 } else {
-                    position_under(&window, rect.position.x, f64::from(rect.size.width));
-                    window.set_visible(true);
-                    window.set_focus();
-                    send(&webview, &poller.current(), false);
+                    position_under(&app.window, rect.position.x, f64::from(rect.size.width));
+                    app.window.set_visible(true);
+                    app.window.set_focus();
+                    send(&app.webview, &app.poller.current(), false);
+                    dress(&app.webview, &app.look);
+                    act(&app.webview, app.activity.as_ref());
                 }
             }
-            Event::UserEvent(AppEvent::Menu(event)) if event.id() == "quit" => {
-                tray = None;
-                *control_flow = ControlFlow::Exit;
-                return;
-            }
-            Event::UserEvent(AppEvent::Panel(message)) => match message.as_str() {
-                "refresh" => {
-                    let _ = refresh.send(());
+            Event::UserEvent(AppEvent::Menu(event)) => match event.id().0.as_str() {
+                "switch" => {
+                    app.set_floating(!app.floating());
+                    app.show_settings();
                 }
-                "sync" => send(&webview, &poller.current(), false),
+                "settings" => app.open_settings(target),
+                "quit" => {
+                    app.tray = None;
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
                 _ => {}
             },
+            Event::UserEvent(AppEvent::Panel(message)) => match message.as_str() {
+                "refresh" => {
+                    let _ = app.refresh.send(());
+                }
+                "sync" => send(&app.webview, &app.poller.current(), false),
+                _ => {}
+            },
+            Event::UserEvent(AppEvent::Settings(message)) => app.change(&message),
+            Event::UserEvent(AppEvent::Updates(answer)) => app.update_answer(answer),
             Event::UserEvent(AppEvent::Usage(snapshot, refreshed)) => {
-                let floating = widget.as_ref().is_some_and(Widget::is_visible);
-
-                if let Some(tray) = tray.as_ref().filter(|_| !floating) {
-                    paint(tray, &config, &snapshot);
-                }
-                send(&webview, &snapshot, refreshed);
-
-                if let Some(widget) = widget.as_mut() {
-                    widget.update(snapshot);
-                }
+                app.usage(snapshot, refreshed);
             }
+            Event::UserEvent(AppEvent::Activity(report)) => app.activity(report),
             _ => {}
         }
 
-        let widget_tick = widget
+        let widget_tick = app
+            .widget
             .as_mut()
             .filter(|widget| widget.is_visible())
             .map(|widget| {
@@ -254,24 +624,40 @@ pub fn run(config: Config) {
 }
 
 /// Polls on a timer, and at once when the panel asks. A single thread, so two
-/// requests to Anthropic never overlap.
+/// requests to Anthropic never overlap. Told to slow down, it waits longer.
 fn watch(config: Config, refresh: Receiver<()>, proxy: EventLoopProxy<AppEvent>) {
     let poller = Poller::new(data_dir());
-    let interval = Duration::from_secs(config.poll_interval);
     let mut asked = false;
+    let mut refusals = 0;
 
     loop {
-        let fetch = || client::fetch(&config);
+        let mut answer = None;
+        let fetch = || {
+            let result = client::fetch(&config);
+            answer = Some(match &result {
+                Err(Unavailable::RateLimited(wait)) => Some(wait.unwrap_or(0)),
+                _ => None,
+            });
+
+            result
+        };
         let snapshot = if asked {
             poller.poll(fetch)
         } else {
             poller.poll_if_stale(config.stale_after, fetch)
         };
 
+        // `None` means the stored reading was fresh and nothing was asked.
+        let wait = answer.flatten();
+        if answer.is_some() {
+            refusals = if wait.is_some() { refusals + 1 } else { 0 };
+        }
+
         if proxy.send_event(AppEvent::Usage(snapshot, asked)).is_err() {
             return;
         }
 
+        let interval = pause(config.poll_interval, refusals, wait.unwrap_or(0));
         asked = match refresh.recv_timeout(interval) {
             Ok(()) => true,
             Err(RecvTimeoutError::Timeout) => false,
@@ -280,95 +666,185 @@ fn watch(config: Config, refresh: Receiver<()>, proxy: EventLoopProxy<AppEvent>)
     }
 }
 
-fn icon(config: &Config, snapshot: &Snapshot) -> Option<Icon> {
+/// How long until the next check: doubled for each refusal in a row, and never
+/// less than Anthropic asked for, up to an hour.
+fn pause(interval: u64, refusals: u32, asked: u64) -> Duration {
+    let doubled = interval.saturating_mul(1 << refusals.min(4));
+
+    Duration::from_secs(doubled.max(asked).min(3600).max(interval))
+}
+
+/// Reports what Claude Code is doing, as its hooks write it down.
+fn follow(proxy: EventLoopProxy<AppEvent>) {
+    let dir = data_dir();
+    let mut tracker = Tracker::default();
+
+    loop {
+        if let Some(report) = tracker.look(&dir) {
+            if proxy.send_event(AppEvent::Activity(report)).is_err() {
+                return;
+            }
+        }
+
+        thread::sleep(ACTIVITY_TICK);
+    }
+}
+
+/// Add or remove the hooks. Returns what to tell the user.
+fn set_connected(settings: &Path, connected: bool) -> String {
+    let outcome = if connected {
+        let Some(app) = login::executable() else {
+            return "Run Claude Tracker as an app to connect it.".to_string();
+        };
+
+        connect::connect(settings, &app).map(|()| {
+            let mut message = format!("Connected. The hooks are in {}.", settings.display());
+
+            if connect::backup(settings).exists() {
+                message.push_str(&format!(
+                    "\nA copy from before is at {}.",
+                    connect::backup(settings).display()
+                ));
+            }
+            message.push_str("\nIf an open Claude Code session does not react, start a new one.");
+
+            message
+        })
+    } else {
+        connect::disconnect(settings).map(|()| {
+            activity::clear(&data_dir());
+            "Disconnected. The hooks have been removed.".to_string()
+        })
+    };
+
+    outcome.unwrap_or_else(|error| error)
+}
+
+fn chime() {
+    if let Some(sound) = NSSound::soundNamed(&NSString::from_str("Glass")) {
+        sound.play();
+    }
+}
+
+/// What was chosen last time, where it still exists.
+fn saved_look(saved: &Value, mascots: &[Mascot], outfits: &[Outfit]) -> Look {
+    let chosen = |key: &str| saved[key].as_str().unwrap_or_default();
+
+    Look {
+        mascot: mascots
+            .iter()
+            .find(|mascot| mascot.id == chosen("mascot"))
+            .cloned()
+            .unwrap_or_else(Mascot::built_in),
+        outfit: outfits
+            .iter()
+            .find(|outfit| outfit.id == chosen("outfit"))
+            .cloned()
+            .unwrap_or_else(Outfit::plain),
+        palette: Palette::from_id(chosen("colour")),
+        silly: saved["silly"].as_bool().unwrap_or(true),
+    }
+}
+
+fn icon(config: &Config, snapshot: &Snapshot, look: &Look, mood: Mood) -> Option<Icon> {
     let percent = snapshot
         .headline_percent(config.menu_bar_metric)
         .map(|percent| (percent / ICON_BUCKET).round() * ICON_BUCKET);
     let side = mascot::ICON_PIXELS as u32;
 
     // Two pixels per point: 32px drawn at 16pt, sharp on Retina.
-    Icon::from_rgba_with_scale(mascot::icon_rgba(percent), side, side, 2.0).ok()
+    let rgba = look.mascot.icon_rgba(percent, mood);
+
+    Icon::from_rgba_with_scale(rgba, side, side, 2.0).ok()
 }
 
-/// The menu, shared by the menu bar item and the widget, with its two ways of
-/// showing the app. Exactly one is ticked.
-struct Choices {
-    menu: Menu,
-    menu_bar: CheckMenuItem,
-    widget: CheckMenuItem,
-}
-
-impl Choices {
-    fn new(floating: bool) -> Self {
-        let menu = Menu::new();
-        let menu_bar =
-            CheckMenuItem::with_id("menu_bar", "Show in menu bar", true, !floating, None);
-        let widget =
-            CheckMenuItem::with_id("widget", "Show as floating widget", true, floating, None);
-
-        menu.append_items(&[
-            &MenuItem::new("Claude Tracker", true, None),
-            &PredefinedMenuItem::separator(),
-            &menu_bar,
-            &widget,
-            &PredefinedMenuItem::separator(),
-            &MenuItem::with_id("refresh", "Refresh now", true, None),
-            &MenuItem::with_id("quit", "Quit Claude Tracker", true, None),
-        ])
-        .expect("could not create the menu");
-
-        Self {
-            menu,
-            menu_bar,
-            widget,
-        }
-    }
-
-    /// A click toggles the clicked item, so both are set afresh.
-    fn check(&self, floating: bool) {
-        self.menu_bar.set_checked(!floating);
-        self.widget.set_checked(floating);
-    }
-}
-
-fn build_tray(config: &Config, snapshot: &Snapshot, menu: &Menu) -> TrayIcon {
+fn build_tray(config: &Config, snapshot: &Snapshot, look: &Look, menu: &Menu) -> TrayIcon {
     let mut builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
         .with_menu_on_left_click(false)
         .with_title(snapshot.menu_bar_label(config.menu_bar_metric))
         .with_tooltip(snapshot.tooltip());
 
-    if let Some(icon) = icon(config, snapshot) {
+    if let Some(icon) = icon(config, snapshot, look, snapshot.mood()) {
         builder = builder.with_icon_templated(icon);
     }
 
     builder.build().expect("could not create the menu bar item")
 }
 
-fn paint(tray: &TrayIcon, config: &Config, snapshot: &Snapshot) {
-    let _ = tray.set_icon_templated(icon(config, snapshot));
+fn paint(
+    tray: &TrayIcon,
+    config: &Config,
+    snapshot: &Snapshot,
+    look: &Look,
+    activity: Option<&Activity>,
+) {
+    let mood = activity.map_or_else(|| snapshot.mood(), |activity| activity.state.mood());
+    let mut tooltip = snapshot.tooltip();
+
+    if let Some(activity) = activity {
+        let mut lines = vec![activity.text.clone()];
+        lines.extend(activity.helpers.iter().cloned());
+        tooltip = format!("{}\n{tooltip}", lines.join("\n"));
+    }
+
+    let _ = tray.set_icon_templated(icon(config, snapshot, look, mood));
     tray.set_title(Some(snapshot.menu_bar_label(config.menu_bar_metric)));
-    let _ = tray.set_tooltip(Some(snapshot.tooltip()));
+    let _ = tray.set_tooltip(Some(tooltip));
 }
 
-fn panel_html(snapshot: &Snapshot) -> String {
-    let (top, bottom) = mascot::body_bounds();
-
+fn panel_html(
+    snapshot: &Snapshot,
+    look: &Look,
+    outfits: &[Outfit],
+    activity: Option<&Activity>,
+) -> String {
     include_str!("../assets/panel.html")
-        .replace("__GRID__", &mascot::GRID.to_string())
-        .replace("__ROWS__", &mascot::svg_rows())
-        .replace("__BODY_TOP__", &top.to_string())
-        .replace("__BODY_BOTTOM__", &bottom.to_string())
-        .replace("__USAGE__", &script_json(snapshot))
+        .replace("__ART__", &look.mascot.svg())
+        .replace("__EXTRAS__", &mascot::svg_extras(outfits))
+        .replace("__LOOK__", &script_json(&look_json(look)))
+        .replace("__USAGE__", &script_json(&snapshot.to_json()))
+        .replace("__ACTIVITY__", &script_json(&activity_json(activity)))
+}
+
+fn look_json(look: &Look) -> Value {
+    json!({
+        "outfit": mascot::safe_id(&look.outfit.id),
+        "colour": format!("#{:06X}", look.palette.body),
+        "hidesEyes": look.outfit.covers(&look.mascot.eyes(Eyes::Open)),
+    })
+}
+
+fn activity_json(activity: Option<&Activity>) -> Value {
+    activity.map_or(Value::Null, |activity| {
+        json!({
+            "mood": activity.state.mood().name(),
+            "text": activity.text,
+            "helpers": activity.helpers,
+        })
+    })
 }
 
 /// JSON that is safe inside a `<script>` element.
-fn script_json(snapshot: &Snapshot) -> String {
-    snapshot.to_json().to_string().replace('<', "\\u003c")
+fn script_json(value: &Value) -> String {
+    value.to_string().replace('<', "\\u003c")
 }
 
 fn send(webview: &WebView, snapshot: &Snapshot, refreshed: bool) {
-    let script = format!("window.receive?.({}, {refreshed})", script_json(snapshot));
+    let script = format!(
+        "window.receive?.({}, {refreshed})",
+        script_json(&snapshot.to_json())
+    );
+    let _ = webview.evaluate_script(&script);
+}
+
+fn dress(webview: &WebView, look: &Look) {
+    let script = format!("window.dress?.({})", script_json(&look_json(look)));
+    let _ = webview.evaluate_script(&script);
+}
+
+fn act(webview: &WebView, activity: Option<&Activity>) {
+    let script = format!("window.act?.({})", script_json(&activity_json(activity)));
     let _ = webview.evaluate_script(&script);
 }
 
@@ -428,13 +904,52 @@ fn position_under(window: &Window, item_x: f64, item_width: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::activity::State;
 
     #[test]
     fn fills_in_the_whole_panel_template() {
-        let html = panel_html(&Snapshot::unavailable("</script><b>"));
+        let outfits = mascot::outfits(Path::new("/nonexistent"), |_| {});
+        let look = saved_look(&json!({}), &[], &outfits);
+        let activity = Activity {
+            state: State::Writing,
+            text: "Editing </script><i>".to_string(),
+            helpers: vec!["Explore: </script><u>".to_string()],
+        };
+        let html = panel_html(
+            &Snapshot::unavailable("</script><b>"),
+            &look,
+            &outfits,
+            Some(&activity),
+        );
 
         assert!(!html.contains("__"));
-        assert!(!html.contains("</script><b>"));
+        assert!(!html.contains("</script><b>") && !html.contains("</script><i>"));
         assert!(html.contains("\\u003c/script>"));
+    }
+
+    #[test]
+    fn waits_longer_each_time_it_is_refused() {
+        let seconds = |refusals, asked| pause(120, refusals, asked).as_secs();
+
+        assert_eq!(seconds(0, 0), 120);
+        assert_eq!(seconds(1, 0), 240);
+        assert_eq!(seconds(2, 0), 480);
+        assert_eq!(seconds(1, 900), 900);
+        assert_eq!(seconds(30, 90_000), 3600);
+    }
+
+    #[test]
+    fn remembers_the_look_and_forgets_what_is_gone() {
+        let outfits = mascot::outfits(Path::new("/nonexistent"), |_| {});
+        let look = saved_look(
+            &json!({"outfit": "crown", "colour": "ocean", "mascot": "gone", "silly": false}),
+            &[],
+            &outfits,
+        );
+
+        assert_eq!(look.outfit.id, "crown");
+        assert_eq!(look.palette.id, "ocean");
+        assert_eq!(look.mascot.id, "claude");
+        assert!(!look.silly);
     }
 }

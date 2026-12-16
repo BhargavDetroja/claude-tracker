@@ -5,11 +5,18 @@ use std::fmt;
 
 #[derive(Debug, PartialEq)]
 pub enum Unavailable {
-    KeychainUnreadable { service: String, detail: String },
-    KeychainMissing { service: String },
+    KeychainUnreadable {
+        service: String,
+        detail: String,
+    },
+    KeychainMissing {
+        service: String,
+    },
     MalformedCredentials,
     TokenExpired,
     Unauthorized,
+    /// Too many requests, with the wait it asked for in seconds.
+    RateLimited(Option<u64>),
     EndpointFailed(u16),
     EndpointUnreachable(String),
     UnrecognisedResponse,
@@ -35,6 +42,9 @@ impl fmt::Display for Unavailable {
             }
             Self::Unauthorized => {
                 f.write_str("Claude rejected the token. Open Claude Code to sign in again.")
+            }
+            Self::RateLimited(_) => {
+                f.write_str("Anthropic asked us to slow down (HTTP 429). Checking again later.")
             }
             Self::EndpointFailed(status) => {
                 write!(f, "The usage endpoint returned HTTP {status}.")

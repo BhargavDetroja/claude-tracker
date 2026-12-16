@@ -20,16 +20,29 @@
 </p>
 
 A small macOS menu bar app that shows how much of your Claude Code session and
-weekly allowance you have spent, drawn as a little creature who fills up from
-his feet as you work. It checks once every sixty seconds.
+weekly allowance you have spent, with a little creature who reacts to your work.
+It checks every two minutes, and waits longer if Anthropic asks it to slow down.
 
 - **Both windows at once.** The rolling five hour session and the seven day
   allowance, each with a live countdown to the moment it resets.
+- **A short menu.** Right-click to switch between menu bar and widget, open
+  Settings or quit. Everything else is in the Settings window.
 - **At a glance.** The menu bar icon fills as you spend, with the exact figure
   beside it. You never have to open anything to know where you stand.
 - **Or a floating widget.** Choose it instead of the menu bar: a faded mascot
   that stays above your other windows, blinking and shuffling its feet. Point at
   it to see your figures, drag it anywhere, and right-click it to switch back.
+- **Tells you in time.** Notifications at 75% and 90%, another when your
+  session resets, and a forecast of when you will hit the limit at your current
+  pace.
+- **Shows what Claude Code is doing.** Connect it in Settings and the mascot
+  thinks, reads, writes, runs commands and tests along with you, with a speech
+  bubble naming the step. Sub-agents appear as small helpers beside it. It tells
+  you when Claude is waiting for you.
+- **A mascot with moods.** He waves hello, dozes when nothing is being used,
+  breaks a sweat as the session runs out, celebrates a finished task and takes
+  the odd coffee break. Choose his hat and colour, or draw your own.
+- **Starts with your Mac** if you tick "Start at login" in Settings.
 - **Your token stays put.** Read from the macOS Keychain and sent only to
   Anthropic. No account, no telemetry, no server in between.
 - **Honest when it breaks.** If a check fails it keeps your last reading and
@@ -41,7 +54,9 @@ his feet as you work. It checks once every sixty seconds.
 
 - [Why this is open source](#why-this-is-open-source)
 - [Requirements](#requirements)
-- [Build it](#build-it)
+- [Get it](#get-it)
+- [Connect Claude Code](#connect-claude-code)
+- [Draw your own](#draw-your-own)
 - [The first launch](#the-first-launch)
 - [Configuration](#configuration)
 - [How it works](#how-it-works)
@@ -92,17 +107,22 @@ Read them before you run this. They are the point.
 | --- | --- |
 | **macOS** | The credential read uses the macOS Keychain and the icon is a macOS template image |
 | **[Claude Code](https://claude.com/claude-code)** | Installed and signed in. The app has no login of its own, it borrows the credentials Claude Code already stored |
-| **[Rust](https://rustup.rs)** | Stable toolchain, only needed to build |
+| **[Rust](https://rustup.rs)** | Stable toolchain, only needed to build from source |
 | **Xcode Command Line Tools** | `xcode-select --install` |
 
 The built app needs nothing else. It uses the WebKit that ships with macOS.
 
 ---
 
-## Build it
+## Get it
 
-There is no signed release. You build the app yourself, which takes about a
-minute and produces an app macOS opens without any warning.
+Download the `.dmg` for your Mac from
+[Releases](https://github.com/BhargavDetroja/claude-tracker/releases):
+`aarch64` for Apple silicon, `x86_64` for Intel. It is not notarized, so see
+[The first launch](#the-first-launch).
+
+Or build it yourself, which takes about a minute and produces an app macOS opens
+without any warning.
 
 ```bash
 git clone https://github.com/BhargavDetroja/claude-tracker.git
@@ -111,7 +131,7 @@ cd claude-tracker
 scripts/build-app.sh
 ```
 
-The finished app is about 1.5 MB and is written to:
+The finished app is about 2 MB and is written to:
 
 ```
 dist/
@@ -158,6 +178,36 @@ dialog for something that reads your Keychain.
 
 ---
 
+## Connect Claude Code
+
+Right-click the mascot or the menu bar item, choose **Settings…** and tick
+**Connect to Claude Code**. The app adds
+[hooks](https://code.claude.com/docs/en/hooks) to `~/.claude/settings.json` that
+run `claude-tracker hook` as Claude Code works. Your other settings and hooks
+stay as they are, and a copy of the file from before is saved next to it as
+`settings.json.before-claude-tracker`. Untick it to remove the hooks.
+
+If you connected with an earlier version, Settings offers **Update** so that
+sub-agents show too.
+
+The hook writes a short label such as `Editing app.rs` to a file on your Mac.
+It does not keep your prompts, commands or file contents, and it sends nothing
+anywhere.
+
+One limit: Claude Code does not report the moment you approve a tool, so
+"Needs your OK" stays until that tool has finished.
+
+---
+
+## Draw your own
+
+Choose **Draw your own…** under Mascot in Settings to open the drawings folder. A mascot or an
+outfit is a small text file; the `README.md` in that folder explains the format,
+and the built-in ones in [`assets/`](assets/) are good examples. Choose
+**Settings…** again to see a new file.
+
+---
+
 ## Configuration
 
 The defaults live in [`src/config.rs`](src/config.rs). Override them with
@@ -171,8 +221,9 @@ environment variables, or with `KEY=value` lines in
 | Beta header | `CLAUDE_OAUTH_BETA` | `oauth-2025-04-20` |
 | Request timeout, seconds | `CLAUDE_REQUEST_TIMEOUT` | `10` |
 | Which window drives the icon | `CLAUDE_MENU_BAR_METRIC` | `five_hour` |
-| Polling interval, seconds (minimum 15) | `CLAUDE_POLL_INTERVAL` | `60` |
+| Polling interval, seconds (minimum 15) | `CLAUDE_POLL_INTERVAL` | `120` |
 | Skip a check if the reading is younger than | `CLAUDE_STALE_AFTER` | `45` |
+| Where Claude Code keeps its settings | `CLAUDE_CONFIG_DIR` | `~/.claude` |
 
 `CLAUDE_MENU_BAR_METRIC` accepts `five_hour`, `seven_day` or `highest`. Use
 `highest` if you would rather the icon always show whichever limit is closest.
@@ -181,7 +232,7 @@ environment variables, or with `KEY=value` lines in
 
 ## How it works
 
-A background thread checks once a minute. It:
+A background thread checks every two minutes. It:
 
 1. Reads the OAuth token from the Keychain under `Claude Code-credentials`.
 2. Asks Anthropic for your usage, using the same endpoint Claude Code calls for
@@ -194,6 +245,9 @@ open. That read never leaves your machine.
 
 The app opts out of macOS App Nap, so the timer is not throttled while there is
 no window on screen.
+
+**Check for updates**, in Settings, asks GitHub for the latest release, only when
+you choose it.
 
 ### About that endpoint
 
@@ -210,19 +264,21 @@ that reports zero.
 
 ## The icon
 
-The character is defined once, as a grid of characters in
-[`mascot.rs`](src/mascot.rs):
+The character is defined once, in
+[`assets/mascots/claude.txt`](assets/mascots/claude.txt):
 
 ```
-"...BBBBBBBBBB...",
-"...BEEBBBBEEB...",   B = body, E = eye, . = empty
-".BBBBBBBBBBBBBB.",
-"...BB.BB.BB.BB..",
+...BBBBBBBBBB...
+...BEEBBBBEEB...   B = body, E = eye, . = empty
+.BBBBBBBBBBBBBB.
+...BB.BB.BB.BB..
 ```
 
-That one grid draws both the menu bar icon (a macOS *template image*, so macOS
-tints it to match a light or dark menu bar) and the panel's SVG, so the two can
-never disagree. He fills from his feet up as the session is spent.
+That one grid draws the menu bar icon, the panel and the widget, so they can
+never disagree. The menu bar icon is a macOS *template image*, tinted to match a
+light or dark menu bar, so it fills from the feet up as the session is spent.
+The panel and widget show the mascot in colour, with a usage bar under the
+feet.
 
 The app icon is made from `assets/icon.png` at build time. Replace that file to
 change it.
@@ -236,15 +292,29 @@ src/
 ├── main.rs          entry point and the `poll` command
 ├── app.rs           menu bar item and panel window
 ├── widget.rs        the floating widget
+├── settings.rs      the Settings window
+├── bubble.rs        the speech bubble
+├── crew.rs          helper mascots for sub-agents
+├── activity.rs      the `hook` command and what Claude Code is doing
+├── connect.rs       adds and removes the hooks
+├── prefs.rs         your saved choices
+├── system.rs        opens folders, pages and System Settings
+├── updates.rs       check for updates
+├── alerts.rs        notifications
+├── forecast.rs      pace and idle time, from recent readings
+├── login.rs         start at login
 ├── client.rs        calls the usage endpoint
 ├── credentials.rs   reads the Keychain
 ├── snapshot.rs      immutable reading, defensive parsing
 ├── poller.rs        poll, store, keep the last good reading
-├── mascot.rs        the character grid and menu bar image
+├── mascot.rs        mascots, outfits, colours and the menu bar image
 ├── config.rs        settings
 └── error.rs         messages shown when a check fails
 
 assets/panel.html    the panel
+assets/settings.html the Settings window
+assets/mascots/      the built-in mascot
+assets/outfits/      the built-in outfits
 scripts/build-app.sh makes the .app and .dmg
 ```
 
@@ -268,8 +338,11 @@ are signed in. The entry only exists once you have.
 
 **The figures never change.** Check the app is actually running, then look at
 `~/Library/Application Support/claude-tracker/claude-tracker.log`. An `HTTP 429`
-in there means Anthropic rate limited the request, usually because several
-copies were polling at once.
+in there means Anthropic rate limited the request. The app then waits longer
+before the next check. Running several copies at once makes it more likely.
+
+**The mascot does not react to Claude Code.** Check that "Connect to Claude
+Code" is ticked in Settings, then start a new Claude Code session.
 
 **macOS reports the app as damaged.** Rebuild it. This happens when something
 writes inside a signed `.app` bundle after it was signed.

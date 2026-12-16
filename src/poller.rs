@@ -3,11 +3,12 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 
 use crate::error::Unavailable;
+use crate::forecast;
 use crate::snapshot::Snapshot;
 
 const LOG_LIMIT: u64 = 256 * 1024;
@@ -22,15 +23,21 @@ impl Poller {
     }
 
     pub fn poll(&self, fetch: impl FnOnce() -> Result<Snapshot, Unavailable>) -> Snapshot {
-        let snapshot = fetch().unwrap_or_else(|error| {
-            let reason = error.to_string();
-            self.log(&format!("Claude usage poll failed. {reason}"));
-
-            match self.last_known() {
-                Some(last) => last.mark_stale(reason),
-                None => Snapshot::unavailable(reason),
+        let snapshot = match fetch() {
+            Ok(mut snapshot) => {
+                forecast::observe(&self.dir, &mut snapshot);
+                snapshot
             }
-        });
+            Err(error) => {
+                let reason = error.to_string();
+                log(&self.dir, &format!("Claude usage poll failed. {reason}"));
+
+                match self.last_known() {
+                    Some(last) => last.mark_stale(reason),
+                    None => Snapshot::unavailable(reason),
+                }
+            }
+        };
 
         self.remember(&snapshot);
 
@@ -80,22 +87,23 @@ impl Poller {
             .and_then(|()| fs::rename(&temporary, self.cache_path()));
 
         if let Err(error) = written {
-            self.log(&format!("Could not store the reading: {error}"));
+            log(&self.dir, &format!("Could not store the reading: {error}"));
         }
     }
+}
 
-    fn log(&self, message: &str) {
-        let path = self.dir.join("claude-tracker.log");
+/// A short log, started again when it grows.
+pub fn log(dir: &Path, message: &str) {
+    let path = dir.join("claude-tracker.log");
 
-        if fs::metadata(&path).is_ok_and(|file| file.len() > LOG_LIMIT) {
-            let _ = fs::remove_file(&path);
-        }
+    if fs::metadata(&path).is_ok_and(|file| file.len() > LOG_LIMIT) {
+        let _ = fs::remove_file(&path);
+    }
 
-        let _ = fs::create_dir_all(&self.dir);
+    let _ = fs::create_dir_all(dir);
 
-        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "[{}] {message}", Utc::now().to_rfc3339());
-        }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "[{}] {message}", Utc::now().to_rfc3339());
     }
 }
 

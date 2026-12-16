@@ -7,6 +7,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
 
 use crate::config::Metric;
+use crate::mascot::Mood;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
@@ -17,6 +18,12 @@ pub struct Snapshot {
     pub fetched_at: DateTime<Utc>,
     pub is_stale: bool,
     pub error: Option<String>,
+    /// When the session limit is reached at the recent pace, if before reset.
+    pub limit_at: Option<DateTime<Utc>>,
+    /// Usage has not moved for a while.
+    pub idle: bool,
+    /// Usage went up in the last few minutes.
+    pub working: bool,
 }
 
 impl Snapshot {
@@ -49,6 +56,9 @@ impl Snapshot {
             fetched_at: Utc::now(),
             is_stale: false,
             error: None,
+            limit_at: None,
+            idle: false,
+            working: false,
         }
     }
 
@@ -62,6 +72,9 @@ impl Snapshot {
             fetched_at: Utc::now(),
             is_stale: true,
             error: Some(error.into()),
+            limit_at: None,
+            idle: false,
+            working: false,
         }
     }
 
@@ -70,7 +83,19 @@ impl Snapshot {
         Self {
             is_stale: true,
             error: Some(error.into()),
+            limit_at: None,
+            working: false,
             ..self
+        }
+    }
+
+    /// How the mascot feels about it.
+    pub fn mood(&self) -> Mood {
+        match self.five_hour_percent {
+            Some(percent) if percent >= 75.0 => Mood::Worried,
+            Some(_) if self.working => Mood::Working,
+            Some(percent) if percent == 0.0 || self.idle => Mood::Asleep,
+            _ => Mood::Awake,
         }
     }
 
@@ -103,6 +128,11 @@ impl Snapshot {
             format_percent(self.seven_day_percent),
         );
 
+        if let Some(at) = self.limit_at {
+            tooltip.push_str("\nAt this pace, limit in about ");
+            tooltip.push_str(&duration((at - Utc::now()).num_seconds()));
+        }
+
         if self.is_stale {
             tooltip.push_str("\nLast updated ");
             tooltip.push_str(&ago((Utc::now() - self.fetched_at).num_seconds()));
@@ -122,6 +152,10 @@ impl Snapshot {
             "fetched_at": iso(&self.fetched_at),
             "is_stale": self.is_stale,
             "error": self.error,
+            "limit_at": self.limit_at.as_ref().map(iso),
+            "idle": self.idle,
+            "working": self.working,
+            "mood": self.mood().name(),
         })
     }
 
@@ -134,6 +168,9 @@ impl Snapshot {
             fetched_at: date(&data["fetched_at"]).unwrap_or_else(Utc::now),
             is_stale: data["is_stale"].as_bool().unwrap_or(false),
             error: data["error"].as_str().map(str::to_string),
+            limit_at: date(&data["limit_at"]),
+            idle: data["idle"].as_bool().unwrap_or(false),
+            working: data["working"].as_bool().unwrap_or(false),
         })
     }
 }
@@ -150,6 +187,19 @@ pub fn format_percent(percent: Option<f64>) -> String {
     match percent {
         Some(percent) => format!("{}%", percent.round()),
         None => "unknown".to_string(),
+    }
+}
+
+/// "2h 14m", "6d 22h", "45s": the largest two units that matter.
+pub fn duration(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    let (days, hours, minutes) = (seconds / 86400, seconds % 86400 / 3600, seconds % 3600 / 60);
+
+    match (days, hours, minutes) {
+        (0, 0, 0) => format!("{seconds}s"),
+        (0, 0, _) => format!("{minutes}m"),
+        (0, _, _) => format!("{hours}h {minutes}m"),
+        _ => format!("{days}d {hours}h"),
     }
 }
 
@@ -252,6 +302,22 @@ mod tests {
         assert_eq!(snapshot.headline_percent(Metric::FiveHour), Some(42.0));
         assert_eq!(snapshot.headline_percent(Metric::SevenDay), Some(88.0));
         assert_eq!(snapshot.headline_percent(Metric::Highest), Some(88.0));
+    }
+
+    #[test]
+    fn has_a_mood_to_match_the_usage() {
+        let at = |percent| Snapshot::from_api_response(&usage_payload(percent, 0.0)).mood();
+
+        assert_eq!(at(0.0), Mood::Asleep);
+        assert_eq!(at(40.0), Mood::Awake);
+        assert_eq!(at(80.0), Mood::Worried);
+
+        let mut idle = Snapshot::from_api_response(&usage_payload(40.0, 0.0));
+        idle.idle = true;
+        assert_eq!(idle.mood(), Mood::Asleep);
+
+        idle.working = true;
+        assert_eq!(idle.mood(), Mood::Working);
     }
 
     #[test]

@@ -13,10 +13,8 @@
             --hairline: rgba(0, 0, 0, .10);
             --track: rgba(0, 0, 0, .08);
 
-            /* The mascot: spent rows, unspent rows, and his eyes */
-            --clay: #C96442;
-            --cold: #D8D4C8;
-            --eye: #17170F;
+            /* The mascot's colour; chosen in Settings. */
+            --clay: #D9704A;
 
             --accent: #6F6B62;
         }
@@ -28,8 +26,6 @@
                 --muted: #918C82;
                 --hairline: rgba(255, 255, 255, .12);
                 --track: rgba(255, 255, 255, .10);
-                --cold: #3A3A36;
-                --eye: #0F0F0D;
                 --accent: #918C82;
             }
         }
@@ -54,35 +50,58 @@
         .panel { display: flex; flex-direction: column; height: 100%; padding: 14px 16px 12px; }
 
         header { display: flex; align-items: center; justify-content: space-between; }
-        .title { font-size: 13px; font-weight: 600; letter-spacing: -.01em; }
+        .title {
+            font-size: 13px; font-weight: 600; letter-spacing: -.01em;
+            min-width: 0; margin-right: 8px;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        }
 
-        .status { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+        .status { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
         /* A square, not a dot: everything in this panel is on the pixel grid. */
         .status .box { width: 6px; height: 6px; background: var(--accent); }
         .status[data-stale="true"] .box { background: var(--muted); }
 
         /* ----------------------------------------------------- mascot --- */
 
-        .stage { display: grid; place-items: center; padding: 8px 0 2px; }
+        /* Room above him for tall hats. */
+        .stage { display: grid; place-items: center; padding: 28px 0 2px; }
 
-        .mascot { width: 164px; height: 164px; shape-rendering: crispEdges; }
+        .mascot { width: 136px; height: 144.5px; shape-rendering: crispEdges; overflow: visible; }
 
-        /* Rows light from his feet upward, each one a beat behind the last. */
-        .row .body {
-            fill: var(--cold);
-            transition: fill 220ms steps(2, end);
-            transition-delay: var(--d, 0ms);
-        }
-        .row[data-lit="true"] .body { fill: var(--clay); }
+        .body rect { fill: var(--clay); }
 
-        /* The eyes never change, so he stays himself at every level. */
-        .eye { fill: var(--eye); }
+        /* Sub-agents, small, in the room beside him. */
+        .stage { position: relative; }
+        .helpers { position: absolute; left: 0; bottom: 4px; display: flex; flex-wrap: wrap-reverse; width: 76px; gap: 2px; }
+        .helpers svg { width: 24px; height: 27px; shape-rendering: crispEdges; }
+
+        /* The session, as a bar under his feet. */
+        .usage-track { fill: var(--track); }
+        .usage-fill { fill: var(--clay); }
+        .mascot[data-alarm="true"] .usage-fill { fill: #D64541; }
+
+        /* Props, outfits and eyes: only what applies is shown. */
+        .mood, .outfit, .eyes { display: none; }
+        .mascot[data-mood="working"] .mood-working,
+        .mascot[data-mood="asleep"] .mood-asleep,
+        .mascot[data-mood="worried"] .mood-worried,
+        .mascot[data-mood="thinking"] .mood-thinking,
+        .mascot[data-mood="writing"] .mood-writing,
+        .mascot[data-mood="running"] .mood-running,
+        .mascot[data-mood="testing"] .mood-testing,
+        .mascot[data-mood="done"] .mood-done,
+        .mascot[data-mood="error"] .mood-error,
+        .mascot[data-mood="waiting"] .mood-waiting,
+        .mascot[data-eyes="open"] .eyes-open,
+        .mascot[data-eyes="shut"] .eyes-shut,
+        .mascot[data-eyes="up"] .eyes-up,
+        .mascot[data-eyes="down"] .eyes-down,
+        .mascot[data-eyes="happy"] .eyes-happy { display: inline; }
 
         .mascot[data-alarm="true"] { animation: blink 1.1s steps(1, end) infinite; }
         @keyframes blink { 0%, 60% { opacity: 1; } 61%, 100% { opacity: .62; } }
 
         @media (prefers-reduced-motion: reduce) {
-            .row .body { transition: none; }
             .mascot[data-alarm="true"] { animation: none; }
         }
 
@@ -94,6 +113,8 @@
             font-variant-numeric: tabular-nums; color: var(--accent);
         }
         .headline .caption { font-size: 11px; color: var(--muted); margin-top: 2px; }
+        .headline .forecast { font-size: 11px; color: var(--accent); margin-top: 3px; }
+        .headline .forecast:empty { display: none; }
 
         .weekly { margin-top: 12px; padding-top: 11px; border-top: 1px solid var(--hairline); }
         .weekly-row { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 7px; }
@@ -132,7 +153,7 @@
 <body>
     <div class="panel" id="panel" data-severity="ok">
         <header>
-            <span class="title">Claude Code</span>
+            <span class="title" id="title">Claude Code</span>
             <span class="status" id="status" data-stale="false">
                 <span class="box"></span>
                 <span id="status-text">Live</span>
@@ -140,16 +161,21 @@
         </header>
 
         <div class="stage">
-            <svg class="mascot" id="mascot" viewBox="0 0 __GRID__ __GRID__" role="img"
-                 aria-label="Session usage drawn as a character filling from the feet up"
+            <svg class="mascot" id="mascot" viewBox="0 0 16 17" role="img"
+                 aria-label="A character with a bar under its feet showing session usage"
                  data-alarm="false">
-                __ROWS__
+                __ART__
+                __EXTRAS__
+                <rect class="usage-track" x="3" y="16.2" width="10" height="0.8"></rect>
+                <rect class="usage-fill" id="usage-fill" x="3" y="16.2" width="0" height="0.8"></rect>
             </svg>
+            <div class="helpers" id="helpers"></div>
         </div>
 
         <div class="headline">
             <div class="value" id="five-hour-value">—</div>
             <div class="caption">5-hour session &middot; <span id="five-hour-reset">—</span></div>
+            <div class="forecast" id="forecast"></div>
         </div>
 
         <div class="weekly">
@@ -172,12 +198,13 @@
     </div>
 
     <script>
-        const BODY_TOP = __BODY_TOP__;
-        const BODY_BOTTOM = __BODY_BOTTOM__;
-
         const el = {
             panel: document.getElementById('panel'),
             mascot: document.getElementById('mascot'),
+            stage: document.querySelector('.stage'),
+            helpers: document.getElementById('helpers'),
+            usageFill: document.getElementById('usage-fill'),
+            title: document.getElementById('title'),
             status: document.getElementById('status'),
             statusText: document.getElementById('status-text'),
             fiveHourValue: document.getElementById('five-hour-value'),
@@ -185,12 +212,17 @@
             sevenDayValue: document.getElementById('seven-day-value'),
             sevenDayReset: document.getElementById('seven-day-reset'),
             sevenDayBar: document.getElementById('seven-day-bar'),
+            forecast: document.getElementById('forecast'),
             notice: document.getElementById('notice'),
             updated: document.getElementById('updated'),
             refresh: document.getElementById('refresh'),
         };
 
         let usage = __USAGE__;
+        let activity = __ACTIVITY__;
+        let worn = {};
+        /* What his eyes do in each mood; anything else keeps them open. */
+        const EYES = { asleep: 'shut', thinking: 'up', working: 'down', writing: 'down', running: 'down', done: 'happy' };
 
         function severity(percent) {
             if (percent === null) return 'ok';
@@ -221,6 +253,52 @@
             return 'resets in ' + seconds + 's';
         }
 
+        /** How long until the limit, at the recent pace. */
+        function forecast(iso) {
+            if (!iso) return '';
+            const left = countdown(iso);
+            return left.startsWith('resets in ') ? 'At this pace, limit in ~' + left.slice(10) : '';
+        }
+
+        /** Called by the app when the panel opens or his look changes. */
+        function dress(look) {
+            worn = look;
+            el.mascot.querySelectorAll('.outfit').forEach((group) => {
+                group.style.display = group.dataset.name === look.outfit ? 'inline' : 'none';
+            });
+            el.stage.style.setProperty('--clay', look.colour);
+            eyes();
+        }
+
+        /** A small copy of him for each sub-agent, named on hover. */
+        function gather(helpers) {
+            el.helpers.replaceChildren(...helpers.slice(0, 6).map((what) => {
+                const small = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                small.setAttribute('viewBox', '0 0 16 17');
+                const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+                title.textContent = what;
+                const body = el.mascot.querySelector('.body').cloneNode(true);
+                const eyes = el.mascot.querySelector('.eyes-open').cloneNode(true);
+                eyes.removeAttribute('class');
+                small.append(title, body, eyes);
+
+                return small;
+            }));
+        }
+
+        /** Eyes an outfit hides are left open. */
+        function eyes() {
+            const mood = el.mascot.dataset.mood;
+            const wanted = EYES[mood] || 'open';
+            el.mascot.dataset.eyes = worn.hidesEyes && wanted !== 'shut' ? 'open' : wanted;
+        }
+
+        /** Called by the app when Claude Code starts or finishes something. */
+        function act(fresh) {
+            activity = fresh;
+            render();
+        }
+
         function ago(iso) {
             const seconds = Math.round((Date.now() - new Date(iso).getTime()) / 1000);
             if (Number.isNaN(seconds)) return '';
@@ -237,16 +315,14 @@
             el.panel.dataset.severity = severity(fiveHour);
             el.mascot.dataset.alarm = fiveHour !== null && fiveHour >= 90 ? 'true' : 'false';
 
+            el.mascot.dataset.mood = activity ? activity.mood : usage.mood;
+            el.title.textContent = activity ? activity.text : 'Claude Code';
+            gather(activity ? activity.helpers : []);
             el.fiveHourValue.textContent = percentText(fiveHour);
             el.sevenDayValue.textContent = percentText(sevenDay);
 
-            // He fills from the feet up. Whole rows only: pixel art has no half row.
-            const height = BODY_BOTTOM - BODY_TOP + 1;
-            const litRows = fiveHour > 0 ? Math.round((Math.min(100, fiveHour) / 100) * height) : 0;
-
-            el.mascot.querySelectorAll('.row').forEach((row) => {
-                row.dataset.lit = Number(row.dataset.row) > BODY_BOTTOM - litRows ? 'true' : 'false';
-            });
+            eyes();
+            el.usageFill.setAttribute('width', Math.min(100, Math.max(0, fiveHour || 0)) / 10);
 
             el.sevenDayBar.querySelectorAll('i').forEach((segment, index) => {
                 segment.dataset.on = (sevenDay || 0) >= (index + 1) * 5 ? 'true' : 'false';
@@ -266,6 +342,7 @@
             el.fiveHourReset.textContent = countdown(usage.five_hour_resets_at);
             el.sevenDayReset.textContent = countdown(usage.seven_day_resets_at);
             el.updated.textContent = ago(usage.fetched_at);
+            el.forecast.textContent = forecast(usage.limit_at);
         }
 
         el.refresh.addEventListener('click', () => {
@@ -300,6 +377,7 @@
 
         setInterval(tick, 1000);
         setInterval(syncFromCache, 15000);
+        dress(__LOOK__);
         render();
         syncFromCache();
     </script>

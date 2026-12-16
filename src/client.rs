@@ -14,21 +14,7 @@ pub fn fetch(config: &Config) -> Result<Snapshot, Unavailable> {
     let token = credentials::access_token(&config.keychain_service)?;
     let unreachable = |error: ureq::Error| Unavailable::EndpointUnreachable(error.to_string());
 
-    // macOS's own TLS and trust store: nothing extra to ship.
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::NativeTls)
-        .root_certs(RootCerts::PlatformVerifier)
-        .build();
-
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(config.request_timeout)))
-        .http_status_as_error(false)
-        .user_agent("claude-tracker")
-        .build()
-        .into();
-
-    let mut response = agent
+    let mut response = agent(Duration::from_secs(config.request_timeout))
         .get(&config.usage_endpoint)
         .header("Authorization", &format!("Bearer {token}"))
         .header("anthropic-beta", &config.oauth_beta)
@@ -37,9 +23,34 @@ pub fn fetch(config: &Config) -> Result<Snapshot, Unavailable> {
         .map_err(unreachable)?;
 
     let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok()?.trim().parse().ok());
+
+    if status == 429 {
+        return Err(Unavailable::RateLimited(retry_after));
+    }
+
     let body = response.body_mut().read_to_string().map_err(unreachable)?;
 
     interpret(status, &body)
+}
+
+/// macOS's own TLS and trust store: nothing extra to ship.
+pub fn agent(timeout: Duration) -> ureq::Agent {
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .user_agent("claude-tracker")
+        .build()
+        .into()
 }
 
 fn interpret(status: u16, body: &str) -> Result<Snapshot, Unavailable> {

@@ -26,6 +26,8 @@ pub struct Config {
     pub poll_interval: u64,
     /// A reading younger than this is fresh enough to skip.
     pub stale_after: i64,
+    /// Where Claude Code keeps its settings.
+    pub claude_config_dir: PathBuf,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -62,8 +64,14 @@ impl Config {
                 Some("highest") => Metric::Highest,
                 _ => Metric::FiveHour,
             },
-            poll_interval: number("CLAUDE_POLL_INTERVAL", 60).max(15),
+            poll_interval: number("CLAUDE_POLL_INTERVAL", 120).max(15),
             stale_after: number("CLAUDE_STALE_AFTER", 45) as i64,
+            claude_config_dir: get("CLAUDE_CONFIG_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude")
+                }),
         }
     }
 }

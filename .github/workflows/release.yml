@@ -1,0 +1,39 @@
+# Pushing a tag such as v1.0.0 builds both .dmg files and publishes a release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  dmg:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "Tag $GITHUB_REF_NAME does not match version $version"
+              exit 1
+          fi
+
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+
+      - name: Build for Apple silicon and Intel
+        run: |
+          mkdir out
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+              scripts/build-app.sh "$target"
+              cp dist/*.dmg out/
+          done
+
+      - name: Publish the release
+        run: gh release create "$GITHUB_REF_NAME" out/*.dmg --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
