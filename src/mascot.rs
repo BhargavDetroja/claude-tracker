@@ -79,6 +79,16 @@ pub fn icon_rgba(percent: Option<f64>) -> Vec<u8> {
     rgba
 }
 
+/// Every drawn cell as column, row and whether it is an eye.
+pub fn cells() -> impl Iterator<Item = (usize, usize, bool)> {
+    ART.iter().enumerate().flat_map(|(y, row)| {
+        row.bytes()
+            .enumerate()
+            .filter(|(_, cell)| *cell != b'.')
+            .map(move |(x, cell)| (x, y, cell == b'E'))
+    })
+}
+
 /// The panel's SVG rows. The page lights them itself.
 pub fn svg_rows() -> String {
     let (_, bottom) = body_bounds();

@@ -11,6 +11,7 @@ mod error;
 mod mascot;
 mod poller;
 mod snapshot;
+mod widget;
 
 use config::{data_dir, Config};
 use poller::Poller;

@@ -27,6 +27,9 @@ his feet as you work. It checks once every sixty seconds.
   allowance, each with a live countdown to the moment it resets.
 - **At a glance.** The menu bar icon fills as you spend, with the exact figure
   beside it. You never have to open anything to know where you stand.
+- **Or a floating widget.** Choose it instead of the menu bar: a faded mascot
+  that stays above your other windows, blinking and shuffling its feet. Point at
+  it to see your figures, drag it anywhere, and right-click it to switch back.
 - **Your token stays put.** Read from the macOS Keychain and sent only to
   Anthropic. No account, no telemetry, no server in between.
 - **Honest when it breaks.** If a check fails it keeps your last reading and
@@ -232,6 +235,7 @@ change it.
 src/
 ├── main.rs          entry point and the `poll` command
 ├── app.rs           menu bar item and panel window
+├── widget.rs        the floating widget
 ├── client.rs        calls the usage endpoint
 ├── credentials.rs   reads the Keychain
 ├── snapshot.rs      immutable reading, defensive parsing
@@ -269,6 +273,9 @@ copies were polling at once.
 
 **macOS reports the app as damaged.** Rebuild it. This happens when something
 writes inside a signed `.app` bundle after it was signed.
+
+**The floating widget is lost.** Open the app again from Applications and it
+goes back to the menu bar.
 
 **Nothing appears in the menu bar.** The app has no Dock icon by design. Look at
 the right hand end of the menu bar.

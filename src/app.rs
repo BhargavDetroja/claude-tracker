@@ -1,5 +1,5 @@
-//! The menu bar item and the panel that drops out of it. There is no main
-//! window and no Dock icon.
+//! The app shows itself one of two ways: a menu bar item with a panel that drops
+//! out of it, or a floating widget. There is no main window and no Dock icon.
 
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -7,7 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSEvent, NSScreen, NSWindow, NSWindowButton, NSWindowCollectionBehavior};
+use objc2_app_kit::{
+    NSEvent, NSMenu, NSScreen, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
+};
 use objc2_foundation::{NSActivityOptions, NSPoint, NSProcessInfo, NSString};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
@@ -16,7 +18,7 @@ use tao::platform::macos::{
     ActivationPolicy, EventLoopExtMacOS, WindowBuilderExtMacOS, WindowExtMacOS,
 };
 use tao::window::{Window, WindowBuilder};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use wry::{WebView, WebViewBuilder};
 
@@ -25,6 +27,7 @@ use crate::config::{data_dir, Config, ICON_BUCKET};
 use crate::mascot;
 use crate::poller::Poller;
 use crate::snapshot::Snapshot;
+use crate::widget::Widget;
 
 const WIDTH: f64 = 340.0;
 const HEIGHT: f64 = 430.0;
@@ -32,6 +35,9 @@ const HEIGHT: f64 = 430.0;
 /// How long after losing focus the panel hides, leaving time for a click on the
 /// menu bar item to be seen as "close" rather than "reopen".
 const BLUR_DELAY: Duration = Duration::from_millis(100);
+
+/// How often the floating widget animates and looks for the mouse.
+const WIDGET_TICK: Duration = Duration::from_millis(100);
 
 enum AppEvent {
     Tray(TrayIconEvent),
@@ -97,14 +103,27 @@ pub fn run(config: Config) {
     // be lost, and the panel hidden, before the button comes back up.
     let mut was_open = false;
     let mut worker = Some((refresh_requests, proxy));
+    let mut widget: Option<Widget> = None;
+    let mut choices: Option<Choices> = None;
+    let mut next_tick = Instant::now();
     let worker_config = config.clone();
 
     event_loop.run(move |event, _, control_flow| {
         match event {
             // The status item can only be made once the app is running.
             Event::NewEvents(StartCause::Init) => {
-                if let Some(snapshot) = first.take() {
-                    tray = Some(build_tray(&config, &snapshot));
+                if let (Some(snapshot), Some(mtm)) = (first.take(), MainThreadMarker::new()) {
+                    let floating = Widget::new(mtm, data_dir(), snapshot.clone());
+                    let both = Choices::new(floating.is_visible());
+                    let item = build_tray(&config, &snapshot, &both.menu);
+                    let _ = item.set_visible(!floating.is_visible());
+
+                    // SAFETY: muda's NSMenu, kept alive by `choices`.
+                    floating.set_menu(unsafe { &*both.menu.ns_menu().cast::<NSMenu>() });
+
+                    tray = Some(item);
+                    widget = Some(floating);
+                    choices = Some(both);
                 }
                 if let Some((requests, proxy)) = worker.take() {
                     let config = worker_config.clone();
@@ -115,6 +134,41 @@ pub fn run(config: Config) {
                 if hide_at.is_some_and(|at| Instant::now() >= at) {
                     window.set_visible(false);
                     hide_at = None;
+                }
+            }
+            Event::UserEvent(AppEvent::Menu(event))
+                if event.id() == "menu_bar" || event.id() == "widget" =>
+            {
+                if let (Some(choices), Some(tray), Some(widget)) =
+                    (&choices, &tray, widget.as_mut())
+                {
+                    let floating = event.id() == "widget";
+                    choices.check(floating);
+                    widget.set_visible(floating);
+                    let _ = tray.set_visible(!floating);
+
+                    if floating {
+                        window.set_visible(false);
+                    } else {
+                        paint(tray, &config, &poller.current());
+                    }
+                }
+            }
+            Event::UserEvent(AppEvent::Menu(event)) if event.id() == "refresh" => {
+                let _ = refresh.send(());
+            }
+            // Opening the app again brings the menu bar item back, in case the
+            // widget cannot be found.
+            Event::Reopen { .. } => {
+                if let (Some(choices), Some(tray), Some(widget)) =
+                    (&choices, &tray, widget.as_mut())
+                {
+                    if widget.is_visible() {
+                        choices.check(false);
+                        widget.set_visible(false);
+                        let _ = tray.set_visible(true);
+                        paint(tray, &config, &poller.current());
+                    }
                 }
             }
             Event::WindowEvent {
@@ -166,15 +220,33 @@ pub fn run(config: Config) {
                 _ => {}
             },
             Event::UserEvent(AppEvent::Usage(snapshot, refreshed)) => {
-                if let Some(tray) = &tray {
+                let floating = widget.as_ref().is_some_and(Widget::is_visible);
+
+                if let Some(tray) = tray.as_ref().filter(|_| !floating) {
                     paint(tray, &config, &snapshot);
                 }
                 send(&webview, &snapshot, refreshed);
+
+                if let Some(widget) = widget.as_mut() {
+                    widget.update(snapshot);
+                }
             }
             _ => {}
         }
 
-        *control_flow = match hide_at {
+        let widget_tick = widget
+            .as_mut()
+            .filter(|widget| widget.is_visible())
+            .map(|widget| {
+                if Instant::now() >= next_tick {
+                    widget.tick();
+                    next_tick = Instant::now() + WIDGET_TICK;
+                }
+
+                next_tick
+            });
+
+        *control_flow = match hide_at.into_iter().chain(widget_tick).min() {
             Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
         };
@@ -218,17 +290,50 @@ fn icon(config: &Config, snapshot: &Snapshot) -> Option<Icon> {
     Icon::from_rgba_with_scale(mascot::icon_rgba(percent), side, side, 2.0).ok()
 }
 
-fn build_tray(config: &Config, snapshot: &Snapshot) -> TrayIcon {
-    let menu = Menu::new();
-    menu.append_items(&[
-        &MenuItem::new("Claude Tracker", true, None),
-        &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("quit", "Quit Claude Tracker", true, None),
-    ])
-    .expect("could not create the menu");
+/// The menu, shared by the menu bar item and the widget, with its two ways of
+/// showing the app. Exactly one is ticked.
+struct Choices {
+    menu: Menu,
+    menu_bar: CheckMenuItem,
+    widget: CheckMenuItem,
+}
 
+impl Choices {
+    fn new(floating: bool) -> Self {
+        let menu = Menu::new();
+        let menu_bar =
+            CheckMenuItem::with_id("menu_bar", "Show in menu bar", true, !floating, None);
+        let widget =
+            CheckMenuItem::with_id("widget", "Show as floating widget", true, floating, None);
+
+        menu.append_items(&[
+            &MenuItem::new("Claude Tracker", true, None),
+            &PredefinedMenuItem::separator(),
+            &menu_bar,
+            &widget,
+            &PredefinedMenuItem::separator(),
+            &MenuItem::with_id("refresh", "Refresh now", true, None),
+            &MenuItem::with_id("quit", "Quit Claude Tracker", true, None),
+        ])
+        .expect("could not create the menu");
+
+        Self {
+            menu,
+            menu_bar,
+            widget,
+        }
+    }
+
+    /// A click toggles the clicked item, so both are set afresh.
+    fn check(&self, floating: bool) {
+        self.menu_bar.set_checked(!floating);
+        self.widget.set_checked(floating);
+    }
+}
+
+fn build_tray(config: &Config, snapshot: &Snapshot, menu: &Menu) -> TrayIcon {
     let mut builder = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
+        .with_menu(Box::new(menu.clone()))
         .with_menu_on_left_click(false)
         .with_title(snapshot.menu_bar_label(config.menu_bar_metric))
         .with_tooltip(snapshot.tooltip());
