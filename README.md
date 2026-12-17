@@ -379,3 +379,7 @@ public, and it should stay easy to audit.
 This is an independent project. It is not affiliated with, endorsed by, or
 supported by Anthropic. "Claude" and "Claude Code" are their trademarks, and the
 usage endpoint it reads is undocumented and may change at any time.
+
+---
+
+Find more developer tools on [ToolIndex](https://toolindex.org/).
