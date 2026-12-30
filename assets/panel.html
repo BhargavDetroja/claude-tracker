@@ -126,6 +126,50 @@
         .bar i { flex: 1; height: 6px; background: var(--track); transition: background-color 220ms steps(2, end); }
         .bar i[data-on="true"] { background: var(--accent); }
 
+        /* ------------------------------------------------------ today --- */
+
+        .today {
+            margin-top: 12px; padding-top: 11px; border-top: 1px solid var(--hairline);
+            flex: 1; min-height: 0; display: flex; flex-direction: column;
+        }
+        .today-row { display: flex; align-items: baseline; gap: 8px; font-size: 11px; line-height: 1.7; }
+        .today-row .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .today-row .muted, .today-empty { color: var(--muted); font-variant-numeric: tabular-nums; }
+        .today-row .share { width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
+        .today-row.today-head { font-weight: 550; margin-bottom: 3px; }
+        .today-head .muted { font-weight: 400; }
+        .today-list { flex: 1; min-height: 0; overflow-y: auto; }
+        .today-list .receipts { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--hairline); }
+        .today-empty { font-size: 11px; }
+        button.today-row {
+            width: 100%; padding: 0; border: 0; background: transparent;
+            color: inherit; font-family: inherit; text-align: left; cursor: pointer;
+        }
+        button.today-row:hover { background: var(--track); }
+        button.today-row:disabled { background: transparent; cursor: default; }
+        /* Says that there is more to see. */
+        button.today-row:not(:disabled)::after { content: "›"; color: var(--muted); }
+
+        /* A receipt opened from the list, on the same paper as the slip. */
+        .counter {
+            position: fixed; inset: 0; display: none; place-items: center;
+            background: rgba(0, 0, 0, .45);
+        }
+        .counter[data-open="true"] { display: grid; }
+        .paper {
+            width: 230px; padding: 16px 16px 24px;
+            background: #FBF9F3; color: #1A1A18;
+            font: 12px/1.6 ui-monospace, "SF Mono", Menlo, monospace;
+            animation: print 640ms steps(8, end);
+        }
+        @keyframes print { from { transform: translateY(100vh); } }
+        @media (prefers-reduced-motion: reduce) { .paper { animation: none; } }
+        .paper .name { font-weight: 600; text-align: center; overflow-wrap: anywhere; }
+        .paper .line { display: flex; justify-content: space-between; }
+        .paper .rule { border-top: 1px dashed #6F6B62; margin: 7px 0; }
+        .paper .total { font-weight: 600; }
+        .paper .note { color: #6F6B62; text-align: right; }
+
         footer {
             margin-top: auto; padding-top: 10px;
             display: flex; align-items: center; justify-content: space-between;
@@ -189,6 +233,14 @@
             </div>
         </div>
 
+        <div class="today">
+            <button type="button" class="today-row today-head" id="today-head">
+                <span class="name">Today</span>
+                <span class="muted" id="today-total"></span>
+            </button>
+            <div class="today-list" id="today-list"></div>
+        </div>
+
         <div class="notice" id="notice" data-visible="false"></div>
 
         <footer>
@@ -197,8 +249,14 @@
         </footer>
     </div>
 
+    <div class="counter" id="counter" data-open="false">
+        <div class="paper" id="paper" role="dialog" aria-label="Receipt"></div>
+    </div>
+
     <script>
         const el = {
+            counter: document.getElementById('counter'),
+            paper: document.getElementById('paper'),
             panel: document.getElementById('panel'),
             mascot: document.getElementById('mascot'),
             stage: document.querySelector('.stage'),
@@ -213,6 +271,9 @@
             sevenDayReset: document.getElementById('seven-day-reset'),
             sevenDayBar: document.getElementById('seven-day-bar'),
             forecast: document.getElementById('forecast'),
+            todayHead: document.getElementById('today-head'),
+            todayTotal: document.getElementById('today-total'),
+            todayList: document.getElementById('today-list'),
             notice: document.getElementById('notice'),
             updated: document.getElementById('updated'),
             refresh: document.getElementById('refresh'),
@@ -337,6 +398,97 @@
             tick();
         }
 
+        /** One line of "Today": words, a note, and the share of a session. */
+        function row(parts, hint, open) {
+            const line = document.createElement(open ? 'button' : 'div');
+            if (open) line.addEventListener('click', open);
+            line.className = 'today-row';
+            line.title = hint;
+            line.append(...parts.map(([kind, words]) => {
+                const part = document.createElement('span');
+                part.className = kind;
+                part.textContent = words;
+
+                return part;
+            }));
+
+            return line;
+        }
+
+        /** Put a receipt, for a task, a project or the day, on the counter. A click or Escape takes it away. */
+        function unroll(receipt) {
+            const part = (kind, ...inside) => {
+                const box = document.createElement('div');
+                box.className = kind;
+                box.append(...inside);
+
+                return box;
+            };
+            const line = ([name, value], kind = 'line') => part(kind, part('', name), part('', value));
+
+            el.paper.replaceChildren(
+                part('name', receipt.name),
+                part('rule'),
+                ...(receipt.at ? [line(['Finished', receipt.at])] : []),
+                ...receipt.items.map((item) => line(item)),
+                ...(receipt.total ? [part('rule'), line(receipt.total, 'line total')] : []),
+                ...(receipt.note ? [part('note', receipt.note)] : []),
+            );
+            el.counter.dataset.open = 'true';
+        }
+
+        function rollUp() {
+            el.counter.dataset.open = 'false';
+        }
+
+        /* The torn edge: teeth 5px deep along the bottom. */
+        el.paper.style.clipPath = 'polygon(0 0, 100% 0, ' + Array.from({ length: 47 }, (_, tooth) =>
+            (100 - tooth * 100 / 46) + '% ' + (tooth % 2 ? 'calc(100% - 5px)' : '100%')).join(', ') + ')';
+        el.counter.addEventListener('click', rollUp);
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape') rollUp();
+        });
+
+        /** Called by the app when a task ends, its share is known, or on "sync". */
+        function today(day) {
+            const count = (tasks) => tasks + (tasks === 1 ? ' task' : ' tasks');
+            const { total, projects, receipts } = day;
+
+            if (JSON.stringify(day) === today.shown) return;
+            today.shown = JSON.stringify(day);
+
+            el.todayHead.disabled = total.tasks === 0;
+            el.todayHead.onclick = () => unroll({ ...total, name: 'Today' });
+
+            if (total.tasks === 0) {
+                const empty = document.createElement('div');
+                empty.className = 'today-empty';
+                empty.textContent = 'Each task Claude Code finishes is listed here.';
+                el.todayTotal.textContent = '';
+                el.todayList.replaceChildren(empty);
+                return;
+            }
+
+            el.todayTotal.textContent = [count(total.tasks), total.time, total.share && total.share.replace('<', 'under ').replace(/^(?=\d)/, 'about ') + ' of a session']
+                .filter(Boolean).join(' · ');
+
+            const each = document.createElement('div');
+            each.className = 'receipts';
+            each.append(...receipts.map((receipt) => row(
+                [['muted', receipt.at], ['name', receipt.name], ['muted', receipt.time], ['share', receipt.share]],
+                receipt.steps,
+                () => unroll(receipt),
+            )));
+            el.todayList.replaceChildren(
+                ...projects.map((project) => row(
+                    [['name', project.name], ['muted', count(project.tasks) + ' · ' + project.time], ['share', project.share]],
+                    project.name,
+                    () => unroll(project),
+                )),
+                each,
+            );
+        }
+
         /** Clocks run locally so the countdown stays smooth between polls. */
         function tick() {
             el.fiveHourReset.textContent = countdown(usage.five_hour_resets_at);
@@ -371,7 +523,8 @@
 
         // Catch up the moment the panel is reopened, then keep checking while it is.
         document.addEventListener('visibilitychange', function () {
-            if (!document.hidden) syncFromCache();
+            if (document.hidden) rollUp();
+            else syncFromCache();
         });
         window.addEventListener('focus', syncFromCache);
 
@@ -379,6 +532,7 @@
         setInterval(syncFromCache, 15000);
         dress(__LOOK__);
         render();
+        today(__TODAY__);
         syncFromCache();
     </script>
 </body>

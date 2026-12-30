@@ -16,33 +16,53 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" width="330" alt="The Claude Tracker panel showing 62 percent of the session spent, with the mascot filled from his feet to his shoulders.">
+  <img src="assets/screenshot.png" width="330" alt="The Claude Tracker panel. The mascot is writing with two small helpers beside him, 62 percent of the session is spent, and Today lists seven tasks across three projects.">
+  &nbsp;&nbsp;
+  <img src="assets/receipt.png" width="330" alt="A paper receipt for one task: 14 minutes, 22 edits, 4 test runs, 5 commands, 3 helpers and about 9 percent of the session.">
 </p>
 
 A small macOS menu bar app that shows how much of your Claude Code session and
-weekly allowance you have spent, with a little creature who reacts to your work.
-It checks every two minutes, and waits longer if Anthropic asks it to slow down.
+weekly allowance you have spent, and what you spent it on, with a little
+creature who reacts to your work.
+
+**Your limits**
 
 - **Both windows at once.** The rolling five hour session and the seven day
   allowance, each with a live countdown to the moment it resets.
-- **A short menu.** Right-click to switch between menu bar and widget, open
-  Settings or quit. Everything else is in the Settings window.
 - **At a glance.** The menu bar icon fills as you spend, with the exact figure
   beside it. You never have to open anything to know where you stand.
-- **Or a floating widget.** Choose it instead of the menu bar: a faded mascot
-  that stays above your other windows, blinking and shuffling its feet. Point at
-  it to see your figures, drag it anywhere, and right-click it to switch back.
 - **Tells you in time.** Notifications at 75% and 90%, another when your
   session resets, and a forecast of when you will hit the limit at your current
   pace.
-- **Shows what Claude Code is doing.** Connect it in Settings and the mascot
-  thinks, reads, writes, runs commands and tests along with you, with a speech
-  bubble naming the step. Sub-agents appear as small helpers beside it. It tells
-  you when Claude is waiting for you.
-- **A mascot with moods.** He waves hello, dozes when nothing is being used,
-  breaks a sweat as the session runs out, celebrates a finished task and takes
-  the odd coffee break. Choose his hat and colour, or draw your own.
+
+**Where they went**
+
+- **A receipt for each task.** When Claude finishes, a paper slip shows the time,
+  edits, test runs, commands and helpers, and about how much of the session it
+  took.
+- **Today, added up.** The panel lists the day's tasks and totals them for each
+  project. Click any line to see it on paper. [More about receipts](#receipts).
+
+**The mascot**
+
+<p align="center">
+  <img src="assets/moods.png" width="680" alt="The mascot thinking, reading, writing, testing, needing you, done and asleep, in different hats.">
+</p>
+
+- **Shows what Claude Code is doing.** He thinks, reads, writes, runs commands
+  and tests along with it, with a speech bubble naming the step. Sub-agents
+  appear as small helpers beside him. He tells you when Claude is waiting for
+  you.
+- **Lives in the menu bar or floats.** As a floating widget he stays above your
+  other windows. Point at him for your figures, click him for the panel, and
+  drag him anywhere. Right-click to switch between the two.
+- **Has his moods.** He waves hello, dozes when nothing is being used, breaks a
+  sweat as the session runs out, and takes the odd coffee break. Choose his hat
+  and colour, or [draw your own](#draw-your-own).
 - **Starts with your Mac** if you tick "Start at login" in Settings.
+
+**Your trust**
+
 - **Your token stays put.** Read from the macOS Keychain and sent only to
   Anthropic. No account, no telemetry, no server in between.
 - **Honest when it breaks.** If a check fails it keeps your last reading and
@@ -55,9 +75,10 @@ It checks every two minutes, and waits longer if Anthropic asks it to slow down.
 - [Why this is open source](#why-this-is-open-source)
 - [Requirements](#requirements)
 - [Get it](#get-it)
-- [Connect Claude Code](#connect-claude-code)
-- [Draw your own](#draw-your-own)
 - [The first launch](#the-first-launch)
+- [Connect Claude Code](#connect-claude-code)
+- [Receipts](#receipts)
+- [Draw your own](#draw-your-own)
 - [Configuration](#configuration)
 - [How it works](#how-it-works)
 - [The icon](#the-icon)
@@ -199,12 +220,42 @@ One limit: Claude Code does not report the moment you approve a tool, so
 
 ---
 
+## Receipts
+
+Receipts need [Claude Code connected](#connect-claude-code).
+
+| A task that took | What you get when it finishes |
+| --- | --- |
+| Under 30 seconds | One line with its time |
+| 30 seconds or more | A full receipt, for 30 seconds or as long as you point at it |
+
+Click a receipt to put it away. To see it again, open the panel by clicking the
+mascot or the menu bar item, or right-click and choose **Today's receipts**.
+Click a task, a project or **Today** itself for its paper. A task that you
+interrupt, or that ends in an error, gets no receipt. Untick **Receipts** in
+Settings to turn them off.
+
+**Why it says "about".** The share is your usage after the task less your usage
+before it, so it includes anything else your account did in that time. The
+receipt says so when other Claude Code tasks were running. Those tasks each see
+the same rise, so the list splits it evenly between them. If the session reset
+part way through, or usage could not be read, the receipt says that instead of
+guessing.
+
+**What is kept.** While a task runs, the hook notes when it started and one word
+for each step, such as `edit` or `test`. Finished receipts are kept for a month in
+`~/Library/Application Support/claude-tracker/receipts.json`. They hold the
+project folder's name, times and counts, never prompts, commands or file
+contents, and they stay on your Mac.
+
+---
+
 ## Draw your own
 
-Choose **Draw your own…** under Mascot in Settings to open the drawings folder. A mascot or an
-outfit is a small text file; the `README.md` in that folder explains the format,
-and the built-in ones in [`assets/`](assets/) are good examples. Choose
-**Settings…** again to see a new file.
+Choose **Draw your own…** under Mascot in Settings to open the drawings folder. A
+mascot or an outfit is a small text file; the `README.md` in that folder explains
+the format, and the built-in ones in [`assets/`](assets/) are good examples.
+Choose **Settings…** again to see a new file.
 
 ---
 
@@ -232,7 +283,8 @@ environment variables, or with `KEY=value` lines in
 
 ## How it works
 
-A background thread checks every two minutes. It:
+A background thread checks every two minutes, and once more when a task of 30
+seconds or more ends. It:
 
 1. Reads the OAuth token from the Keychain under `Claude Code-credentials`.
 2. Asks Anthropic for your usage, using the same endpoint Claude Code calls for
@@ -294,6 +346,9 @@ src/
 ├── widget.rs        the floating widget
 ├── settings.rs      the Settings window
 ├── bubble.rs        the speech bubble
+├── receipt.rs       what a finished task took
+├── ledger.rs        keeps receipts and adds up the day
+├── slip.rs          the paper slip it is printed on
 ├── crew.rs          helper mascots for sub-agents
 ├── activity.rs      the `hook` command and what Claude Code is doing
 ├── connect.rs       adds and removes the hooks
@@ -343,6 +398,13 @@ before the next check. Running several copies at once makes it more likely.
 
 **The mascot does not react to Claude Code.** Check that "Connect to Claude
 Code" is ticked in Settings, then start a new Claude Code session.
+
+**No receipt appears.** Check that "Connect to Claude Code" and "Receipts" are
+both ticked in Settings. Only tasks started after the app was opened are sure to
+get one.
+
+**A new build looks like the old one.** Opening the app while another copy is
+running only brings up that copy. Quit it from its right-click menu first.
 
 **macOS reports the app as damaged.** Rebuild it. This happens when something
 writes inside a signed `.app` bundle after it was signed.

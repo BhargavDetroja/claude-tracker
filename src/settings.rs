@@ -22,6 +22,7 @@ pub struct State<'a> {
     /// Connected by an earlier version, which listened for less.
     pub outdated: bool,
     pub sound: bool,
+    pub receipts: bool,
     pub notifications: bool,
     pub login: bool,
     /// Start at login and Connect need the app to be an app bundle.
@@ -98,6 +99,7 @@ impl State<'_> {
                 "silly": look.silly,
                 "connect": self.connected,
                 "sound": self.sound,
+                "receipts": self.receipts,
                 "notifications": self.notifications,
                 "login": self.login,
             },
@@ -191,6 +193,7 @@ mod tests {
             connected: false,
             outdated: false,
             sound: false,
+            receipts: true,
             notifications: true,
             login: false,
             bundled: false,

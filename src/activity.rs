@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::mascot::{safe_id, Mood};
+use crate::receipt::{self, Bill, Step, Tally};
 
 /// How long each state is believed, in milliseconds.
 const WORK_LASTS: i64 = 10 * 60 * 1000;
@@ -290,6 +291,90 @@ fn dismiss(folder: &Path, session: &str) {
     }
 }
 
+/// The step a finished tool call adds to the receipt. A failed test run is
+/// still a test run, but a failed edit changed nothing.
+fn step(event: &Value) -> Option<Step> {
+    let failed = match event["hook_event_name"].as_str()? {
+        "SubagentStart" => return Some(Step::Helper),
+        "PostToolUse" => false,
+        "PostToolUseFailure" => true,
+        _ => return None,
+    };
+
+    match tool(event["tool_name"].as_str()?, &event["tool_input"]).0 {
+        State::Writing if !failed => Some(Step::Edit),
+        State::Testing => Some(Step::Test),
+        State::Running if matches!(event["tool_name"].as_str(), Some("Bash" | "PowerShell")) => {
+            Some(Step::Command)
+        }
+        _ => None,
+    }
+}
+
+/// Keep the tally for the receipt, beside the session's own file.
+fn tally(session: &Path, event: &Value, at: i64) -> std::io::Result<()> {
+    let path = session.with_extension("tally");
+
+    match event["hook_event_name"].as_str().unwrap_or_default() {
+        "UserPromptSubmit" => {
+            // Words added while Claude is working belong to the same task.
+            let busy = Tally::read(&path).is_some_and(|tally| tally.end.is_none())
+                && load(session).is_some_and(|session| {
+                    session["state"] != State::Error.name()
+                        && session["at"]
+                            .as_i64()
+                            .is_some_and(|then| at - then < WORK_LASTS)
+                });
+
+            if !busy {
+                if let Some(folder) = path.parent() {
+                    fs::create_dir_all(folder)?;
+                }
+                receipt::begin(&path, at)?;
+            }
+        }
+        "Stop" => receipt::end(&path, at),
+        _ => {
+            if let Some(step) = step(event) {
+                receipt::count(&path, step);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// What a session's last task took.
+fn bill(dir: &Path, session: &Session) -> Option<Bill> {
+    let folder = folder(dir);
+    let tally = Tally::read(&folder.join(format!("{}.tally", session.id)))?;
+    let end = tally.end?;
+    let others = fs::read_dir(&folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "tally"))
+        .filter(|path| path.file_stem().is_none_or(|id| *id != *session.id))
+        .filter(|path| {
+            Tally::read(path).is_some_and(|other| {
+                // One still going, or cut off, was last heard from here.
+                let last = other
+                    .end
+                    .or_else(|| load(&path.with_extension("json"))?["at"].as_i64());
+
+                other.start < end && last.is_some_and(|last| last > tally.start)
+            })
+        })
+        .count();
+
+    Some(Bill {
+        project: session.project.clone(),
+        tally,
+        others,
+    })
+}
+
 /// Note what one hook event says.
 ///
 /// A session has a `.json` file, and a `.agent` file for each sub-agent at
@@ -310,6 +395,9 @@ fn record(dir: &Path, event: &Value, at: i64) -> std::io::Result<()> {
     // A sub-agent is followed only if its start was heard, so that its end
     // will be too.
     let helping = !agent.is_empty() && helper.exists();
+
+    // Before the session's file, so the tally is complete when "Done" is seen.
+    let _ = tally(&path, event, at);
 
     match name {
         "SubagentStart" if !agent.is_empty() => {
@@ -360,7 +448,11 @@ fn record(dir: &Path, event: &Value, at: i64) -> std::io::Result<()> {
 
     match change {
         Change::Ignore => Ok(()),
-        Change::Clear => fs::remove_file(path),
+        Change::Clear => {
+            let _ = fs::remove_file(path.with_extension("tally"));
+
+            fs::remove_file(path)
+        }
         Change::Set(state, label) => {
             let project = event["cwd"]
                 .as_str()
@@ -417,6 +509,7 @@ fn sessions(dir: &Path, now: i64) -> Vec<Session> {
             let at = data["at"].as_i64()?;
 
             if now - at > FORGET_AFTER {
+                let _ = fs::remove_file(path.with_extension("tally"));
                 let _ = fs::remove_file(&path);
                 return None;
             }
@@ -484,6 +577,8 @@ pub struct Report {
     pub shown: Option<Activity>,
     /// A task has just been finished.
     pub finished: bool,
+    /// What each task just finished took.
+    pub bills: Vec<Bill>,
     /// The words for a session that has just started waiting for you.
     pub waiting: Option<String>,
 }
@@ -494,6 +589,8 @@ pub struct Tracker {
     seen: HashMap<String, (State, i64)>,
     shown: Option<Activity>,
     started: bool,
+    /// The sessions whose task had just finished at the last look.
+    ended: Vec<String>,
 }
 
 impl Tracker {
@@ -501,7 +598,15 @@ impl Tracker {
     pub fn look(&mut self, dir: &Path) -> Option<Report> {
         let now = now();
 
-        self.update(&sessions(dir, now), helpers(dir, now), now)
+        let sessions = sessions(dir, now);
+        let mut report = self.update(&sessions, helpers(dir, now), now)?;
+        report.bills = sessions
+            .iter()
+            .filter(|session| self.ended.contains(&session.id))
+            .filter_map(|session| bill(dir, session))
+            .collect();
+
+        Some(report)
     }
 
     fn update(&mut self, sessions: &[Session], helpers: Vec<String>, now: i64) -> Option<Report> {
@@ -514,6 +619,7 @@ impl Tracker {
             })
             .collect();
         let mut report = Report::default();
+        self.ended.clear();
 
         // What was already there when the app opened is not news.
         for (session, state, label) in &live {
@@ -522,6 +628,7 @@ impl Tracker {
             if self.started {
                 if *state == State::Done && before != Some(&(State::Done, session.at)) {
                     report.finished = true;
+                    self.ended.push(session.id.clone());
                 }
 
                 if *state == State::Waiting
@@ -685,6 +792,60 @@ mod tests {
         sneaky["session_id"] = json!("../../x");
         record(&dir, &sneaky, 1000).unwrap();
         assert!(folder(&dir).join("x.json").exists());
+    }
+
+    #[test]
+    fn bills_a_finished_task() {
+        const MINUTE: i64 = 60_000;
+        let dir = std::env::temp_dir().join(format!("claude-bills-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let note = |event: Value, minute: i64| record(&dir, &event, minute * MINUTE).unwrap();
+        let used = |tool: &str, input: Value| {
+            event(
+                "PostToolUse",
+                json!({"tool_name": tool, "tool_input": input}),
+            )
+        };
+        let from = |session: &str, mut event: Value| {
+            event["session_id"] = json!(session);
+            event
+        };
+        let last = |minute: i64| {
+            let sessions = sessions(&dir, minute * MINUTE);
+            let session = sessions.iter().find(|session| session.id == "s1").unwrap();
+            bill(&dir, session)
+        };
+
+        note(event("UserPromptSubmit", json!({"prompt": "my secret"})), 1);
+        note(event("SubagentStart", json!({"agent_id": "x"})), 2);
+        let mut helped = used("Edit", json!({"file_path": "/a/b.rs"}));
+        helped["agent_id"] = json!("x");
+        note(helped, 3);
+        note(used("Bash", json!({"command": "cargo test"})), 4);
+        note(used("Bash", json!({"command": "ls"})), 4);
+        note(used("Read", json!({"file_path": "/a/b.rs"})), 4);
+        // Said while he works, so it is not a new task.
+        note(event("UserPromptSubmit", json!({})), 5);
+        note(from("s2", event("UserPromptSubmit", json!({}))), 6);
+        note(event("Stop", json!({})), 9);
+
+        let bill = last(9).unwrap();
+        let tally = &bill.tally;
+        assert_eq!((tally.start, tally.end), (MINUTE, Some(9 * MINUTE)));
+        assert_eq!((tally.edits, tally.tests), (1, 1));
+        assert_eq!((tally.commands, tally.helpers), (1, 1));
+        assert_eq!((bill.project.as_str(), bill.others), ("shop", 1));
+        let stored = fs::read_to_string(folder(&dir).join("s1.tally")).unwrap();
+        assert!(!stored.contains("secret") && !stored.contains("cargo"));
+
+        // The next task starts from nothing.
+        note(event("UserPromptSubmit", json!({})), 20);
+        note(event("Stop", json!({})), 21);
+        let next = last(21).unwrap().tally;
+        assert_eq!((next.start, next.edits), (20 * MINUTE, 0));
+
+        note(event("SessionEnd", json!({})), 22);
+        assert!(!folder(&dir).join("s1.tally").exists());
     }
 
     fn session(id: &str, state: State, at: i64) -> Session {
