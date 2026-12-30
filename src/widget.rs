@@ -1,6 +1,7 @@
 //! The floating widget, shown instead of the menu bar item if chosen: a faded
 //! mascot above other windows that opens into a small usage card under the
-//! mouse. Drag it anywhere; right click it for the menu. While Claude Code is
+//! mouse. Drag it anywhere; click it for the panel and right click it for the
+//! menu. While Claude Code is
 //! at work a speech bubble says what it is doing.
 //!
 //! It is drawn with AppKit rather than a web view, in a non-activating panel so
@@ -15,6 +16,8 @@ use crate::bubble::Bubble;
 use crate::crew::Crew;
 use crate::mascot::{self, Eyes, Look, Mood};
 use crate::prefs;
+use crate::receipt::Receipt;
+use crate::slip::{self, Slip};
 use crate::snapshot::{duration, Snapshot};
 use chrono::{DateTime, Utc};
 use objc2::rc::Retained;
@@ -22,9 +25,9 @@ use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearanceCustomization, NSBackingStoreType, NSBezierPath, NSColor, NSEvent,
-    NSFloatingWindowLevel, NSFont, NSFontAttributeName, NSFontWeightRegular, NSFontWeightSemibold,
-    NSForegroundColorAttributeName, NSMenu, NSPanel, NSScreen, NSStringDrawing, NSView,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSEventModifierFlags, NSFloatingWindowLevel, NSFont, NSFontAttributeName, NSFontWeightRegular,
+    NSFontWeightSemibold, NSForegroundColorAttributeName, NSMenu, NSPanel, NSScreen,
+    NSStringDrawing, NSView, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
@@ -51,6 +54,8 @@ const PARTY: u128 = 2400;
 const BREAK_EVERY: u128 = 180_000;
 const BREAK_AT: u128 = 90_000;
 const BREAK_LASTS: u128 = 8_000;
+/// Points the mouse can wander in a click before it is a drag.
+const WANDER: f64 = 3.0;
 
 /// One moment of his animation.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -192,6 +197,16 @@ struct Ivars {
     expanded: Cell<bool>,
     /// The mascot sits at the right end of the card, which opens leftwards.
     leftwards: Cell<bool>,
+    press: Cell<Option<Press>>,
+    clicked: Cell<bool>,
+}
+
+/// The mouse button is down on him.
+#[derive(Clone, Copy)]
+struct Press {
+    mouse: NSPoint,
+    window: NSPoint,
+    dragging: bool,
 }
 
 define_class!(
@@ -211,9 +226,34 @@ define_class!(
             true
         }
 
-        #[unsafe(method(mouseDownCanMoveWindow))]
-        fn mouse_down_can_move_window(&self) -> bool {
-            true
+        // Dragging is done here, because a window that AppKit drags by its
+        // background never hears of clicks.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            // The other way to right click.
+            if event.modifierFlags().contains(NSEventModifierFlags::Control) {
+                return self.rightMouseDown(event);
+            }
+
+            self.ivars().press.set(self.window().map(|window| Press {
+                mouse: NSEvent::mouseLocation(),
+                window: window.frame().origin,
+                dragging: false,
+            }));
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, _event: &NSEvent) {
+            self.drag();
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            let press = self.ivars().press.take();
+
+            if press.is_some_and(|press| !press.dragging) {
+                self.ivars().clicked.set(true);
+            }
         }
 
         #[unsafe(method(acceptsFirstMouse:))]
@@ -236,10 +276,26 @@ impl WidgetView {
             pose: Cell::default(),
             expanded: Cell::new(false),
             leftwards: Cell::new(false),
+            press: Cell::new(None),
+            clicked: Cell::new(false),
         });
 
         // SAFETY: NSView's designated initialiser.
         unsafe { msg_send![super(this), initWithFrame: rect(0.0, 0.0, SIDE, SIDE)] }
+    }
+
+    fn drag(&self) {
+        let (Some(mut press), Some(window)) = (self.ivars().press.get(), self.window()) else {
+            return;
+        };
+        let mouse = NSEvent::mouseLocation();
+        let (x, y) = (mouse.x - press.mouse.x, mouse.y - press.mouse.y);
+
+        if press.dragging || x.hypot(y) > WANDER {
+            press.dragging = true;
+            self.ivars().press.set(Some(press));
+            window.setFrameOrigin(NSPoint::new(press.window.x + x, press.window.y + y));
+        }
     }
 
     fn draw(&self) {
@@ -368,6 +424,7 @@ pub struct Widget {
     view: Retained<WidgetView>,
     bubble: Bubble,
     crew: Crew,
+    slip: Slip,
     dir: PathBuf,
     visible: bool,
     /// Bottom left corner of the widget at rest.
@@ -384,7 +441,6 @@ impl Widget {
         let saved = prefs::load(&dir);
 
         let panel = floating_panel(mtm, rect(0.0, 0.0, SIDE, SIDE));
-        panel.setMovableByWindowBackground(true);
 
         let view = WidgetView::new(mtm, look);
         panel.setContentView(Some(&view));
@@ -408,6 +464,7 @@ impl Widget {
             view,
             bubble: Bubble::new(mtm),
             crew: Crew::new(mtm),
+            slip: Slip::new(mtm),
             dir,
             visible: saved["mode"] == "widget",
             origin,
@@ -445,6 +502,7 @@ impl Widget {
 
     pub fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
+        self.slip.hide();
 
         if visible {
             // He waves again.
@@ -496,6 +554,46 @@ impl Widget {
         }
     }
 
+    /// Hand over the receipt for a finished task: from the mascot, or while he
+    /// is away from the menu bar item, given as its frame and its screen's.
+    pub fn hand_over(&mut self, receipt: &Receipt, item: Option<(NSRect, NSRect)>) {
+        if self.visible {
+            self.slip.print(receipt);
+            self.follow();
+        } else if let Some((item, screen)) = item {
+            self.slip.print(receipt);
+            self.slip.place(item, Some(screen), slip::UNDER_ITEM);
+        } else {
+            return;
+        }
+
+        self.slip.show();
+    }
+
+    /// Whether he has been clicked since the last time this was asked.
+    pub fn take_click(&self) -> bool {
+        self.view.ivars().clicked.take()
+    }
+
+    /// Where he is, and the usable part of his screen.
+    pub fn place(&self) -> Option<(NSRect, NSRect)> {
+        Some((self.panel.frame(), self.panel.screen()?.visibleFrame()))
+    }
+
+    pub fn put_receipt_away(&mut self) {
+        self.slip.hide();
+    }
+
+    /// Whether anything of his is on the screen and needs its ticks.
+    pub fn is_active(&self) -> bool {
+        self.visible || self.slip.is_out()
+    }
+
+    /// The receipt's share is known now.
+    pub fn amend(&mut self, receipt: &Receipt) {
+        self.slip.amend(receipt);
+    }
+
     /// Line up a small copy of him for each sub-agent, out of the card's way.
     fn gather(&self) {
         let count = self.activity.as_ref().map_or(0, |a| a.helpers.len());
@@ -522,7 +620,7 @@ impl Widget {
         }
     }
 
-    /// Keep the bubble over the mascot, wherever he is.
+    /// Keep the bubble, helpers and receipt by the mascot, wherever he is.
     fn follow(&self) {
         let mut mascot = self.panel.frame();
 
@@ -534,6 +632,10 @@ impl Widget {
         let screen = self.panel.screen().map(|screen| screen.visibleFrame());
         self.bubble.place(mascot, screen);
         self.crew.place(mascot, screen);
+
+        if self.slip.is_out() {
+            self.slip.place(mascot, screen, slip::OVER_BUBBLE);
+        }
     }
 
     fn animate(&self) {
@@ -571,15 +673,22 @@ impl Widget {
         }
     }
 
-    /// Called ten times a second while visible. The mouse is read directly
+    /// Called ten times a second while active. The mouse is read directly
     /// because a window that never takes focus gets no hover events.
     pub fn tick(&mut self) {
+        let still = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        self.slip.tick(still);
+
+        if !self.visible {
+            return;
+        }
+
         self.animate();
 
-        if self.activity.is_some() {
+        if self.activity.is_some() || self.slip.is_out() {
             self.follow();
 
-            if !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
+            if !still {
                 self.crew
                     .march((self.started.elapsed().as_millis() / 300) as usize);
             }
@@ -771,7 +880,7 @@ fn centre(origin: NSPoint) -> NSPoint {
     NSPoint::new(origin.x + SIDE / 2.0, origin.y + SIDE / 2.0)
 }
 
-fn holds(frame: &NSRect, point: NSPoint) -> bool {
+pub fn holds(frame: &NSRect, point: NSPoint) -> bool {
     point.x >= frame.origin.x
         && point.x <= frame.origin.x + frame.size.width
         && point.y >= frame.origin.y

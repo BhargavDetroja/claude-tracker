@@ -12,7 +12,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSEvent, NSMenu, NSScreen, NSSound, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
 };
-use objc2_foundation::{NSActivityOptions, NSPoint, NSProcessInfo, NSString};
+use objc2_foundation::{NSActivityOptions, NSPoint, NSProcessInfo, NSRect, NSString};
 use serde_json::{json, Value};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
@@ -31,10 +31,12 @@ use crate::client;
 use crate::config::{data_dir, Config, ICON_BUCKET};
 use crate::connect;
 use crate::error::Unavailable;
+use crate::ledger::Ledger;
 use crate::login;
 use crate::mascot::{self, Eyes, Look, Mascot, Mood, Outfit, Palette};
 use crate::poller::{log, Poller};
 use crate::prefs;
+use crate::receipt::{Desk, Share};
 use crate::settings::{self, SettingsWindow};
 use crate::snapshot::Snapshot;
 use crate::system;
@@ -42,7 +44,9 @@ use crate::updates;
 use crate::widget::Widget;
 
 const WIDTH: f64 = 340.0;
-const HEIGHT: f64 = 430.0;
+const HEIGHT: f64 = 570.0;
+/// Room between the panel and the mascot, or his speech bubble.
+const GAP: f64 = 30.0;
 
 /// How long after losing focus the panel hides, leaving time for a click on the
 /// menu bar item to be seen as "close" rather than "reopen".
@@ -53,6 +57,14 @@ const WIDGET_TICK: Duration = Duration::from_millis(100);
 
 /// How often to look at what Claude Code is doing.
 const ACTIVITY_TICK: Duration = Duration::from_millis(400);
+
+/// Who wants a check of the usage now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ask {
+    You,
+    /// A receipt, which can do without if Anthropic has asked for patience.
+    Receipt,
+}
 
 enum AppEvent {
     Tray(TrayIconEvent),
@@ -83,6 +95,7 @@ impl Shortcuts {
         let switch = MenuItem::with_id("switch", switch_label(floating), true, None);
 
         menu.append_items(&[
+            &MenuItem::with_id("today", "Today's receipts", true, None),
             &switch,
             &MenuItem::with_id("settings", "Settings…", true, None),
             &MenuItem::with_id("quit", "Quit Claude Tracker", true, None),
@@ -104,7 +117,7 @@ fn switch_label(floating: bool) -> &'static str {
 struct App {
     config: Config,
     proxy: EventLoopProxy<AppEvent>,
-    refresh: Sender<()>,
+    refresh: Sender<Ask>,
     poller: Poller,
     alerting: Alerts,
     claude_settings: PathBuf,
@@ -113,6 +126,8 @@ struct App {
     outfits: Vec<Outfit>,
     look: Look,
     activity: Option<Activity>,
+    desk: Desk,
+    ledger: Ledger,
     /// The panel that drops from the menu bar item.
     window: Window,
     webview: WebView,
@@ -199,6 +214,7 @@ impl App {
             &self.look,
             &self.outfits,
             self.activity.as_ref(),
+            &self.ledger.today(activity::now()),
         );
         let _ = self.webview.load_html(&html);
     }
@@ -231,6 +247,7 @@ impl App {
             outdated: connect::is_connected(&self.claude_settings)
                 && !connect::is_current(&self.claude_settings),
             sound: prefs::load(&data_dir())["sound"] == true,
+            receipts: wants_receipts(),
             notifications: self.alerting.enabled(),
             login: login::is_enabled(),
             bundled: login::executable().is_some(),
@@ -315,6 +332,7 @@ impl App {
                     chime();
                 }
             }
+            "receipts" => prefs::set(&dir, "receipts", on),
             "notifications" => {
                 self.alerting.set_enabled(on);
 
@@ -344,7 +362,7 @@ impl App {
             }
             "notification_settings" => system::open(system::NOTIFICATION_SETTINGS),
             "refresh" => {
-                let _ = self.refresh.send(());
+                let _ = self.refresh.send(Ask::You);
                 self.note = "Checking your usage…".to_string();
             }
             "updates" => {
@@ -386,6 +404,15 @@ impl App {
         send(&self.webview, &snapshot, refreshed);
         self.paint();
 
+        for receipt in self.desk.read(&snapshot) {
+            self.ledger.note(&receipt);
+
+            if let Some(widget) = self.widget.as_mut() {
+                widget.amend(&receipt);
+            }
+        }
+        self.show_today();
+
         if refreshed && self.note.starts_with("Checking your usage") {
             self.note = snapshot
                 .error
@@ -417,7 +444,54 @@ impl App {
 
         if let Some(widget) = self.widget.as_mut() {
             widget.set_activity(self.activity.clone(), report.finished);
+
+            // There is one slip, so of tasks that end together the last stays.
+            for bill in report.bills.into_iter().filter(|_| wants_receipts()) {
+                let receipt = self.desk.finish(bill);
+                self.ledger.note(&receipt);
+                widget.hand_over(&receipt, self.tray.as_ref().and_then(item_frame));
+
+                if receipt.share == Share::Counting {
+                    let _ = self.refresh.send(Ask::Receipt);
+                }
+            }
         }
+        self.show_today();
+    }
+
+    fn show_today(&self) {
+        let today = script_json(&self.ledger.today(activity::now()));
+        let _ = self
+            .webview
+            .evaluate_script(&format!("window.today?.({today})"));
+    }
+
+    /// Open the panel where it has been put, with everything up to date.
+    fn open_panel(&mut self) {
+        self.window.set_visible(true);
+        self.window.set_focus();
+
+        if let Some(widget) = self.widget.as_mut() {
+            widget.put_receipt_away();
+        }
+
+        send(&self.webview, &self.poller.current(), false);
+        dress(&self.webview, &self.look);
+        act(&self.webview, self.activity.as_ref());
+        self.show_today();
+    }
+
+    /// Open the panel by the mascot, or under the menu bar item.
+    fn open_panel_nearby(&mut self) {
+        let floating = self.widget.as_ref().filter(|widget| widget.is_visible());
+
+        if let Some((mascot, screen)) = floating.and_then(Widget::place) {
+            ns_window(&self.window).setFrameTopLeftPoint(beside(mascot, screen));
+        } else if let Some((item, screen)) = self.tray.as_ref().and_then(item_frame) {
+            place_under(&self.window, item.origin.x + item.size.width / 2.0, screen);
+        }
+
+        self.open_panel();
     }
 }
 
@@ -445,6 +519,7 @@ pub fn run(config: Config) {
     let dir = data_dir();
     let poller = Poller::new(dir.clone());
     let first = poller.current();
+    let ledger = Ledger::load(&dir);
     let wardrobe = dir.join("wardrobe");
     let outfits = mascot::outfits(&wardrobe, |why| log(&dir, &why));
     let mascots = mascot::mascots(&wardrobe, |why| log(&dir, &why));
@@ -465,7 +540,13 @@ pub fn run(config: Config) {
 
     let panel_proxy = proxy.clone();
     let webview = WebViewBuilder::new()
-        .with_html(panel_html(&first, &look, &outfits, None))
+        .with_html(panel_html(
+            &first,
+            &look,
+            &outfits,
+            None,
+            &ledger.today(activity::now()),
+        ))
         .with_accept_first_mouse(true)
         .with_ipc_handler(move |request| {
             let _ = panel_proxy.send_event(AppEvent::Panel(request.body().clone()));
@@ -487,6 +568,8 @@ pub fn run(config: Config) {
         outfits,
         look,
         activity: None,
+        desk: Desk::default(),
+        ledger,
         window,
         webview,
         tray: None,
@@ -567,17 +650,17 @@ pub fn run(config: Config) {
                     app.window.set_visible(false);
                 } else {
                     position_under(&app.window, rect.position.x, f64::from(rect.size.width));
-                    app.window.set_visible(true);
-                    app.window.set_focus();
-                    send(&app.webview, &app.poller.current(), false);
-                    dress(&app.webview, &app.look);
-                    act(&app.webview, app.activity.as_ref());
+                    app.open_panel();
                 }
             }
             Event::UserEvent(AppEvent::Menu(event)) => match event.id().0.as_str() {
                 "switch" => {
                     app.set_floating(!app.floating());
                     app.show_settings();
+                }
+                "today" => {
+                    hide_at = None;
+                    app.open_panel_nearby();
                 }
                 "settings" => app.open_settings(target),
                 "quit" => {
@@ -589,9 +672,12 @@ pub fn run(config: Config) {
             },
             Event::UserEvent(AppEvent::Panel(message)) => match message.as_str() {
                 "refresh" => {
-                    let _ = app.refresh.send(());
+                    let _ = app.refresh.send(Ask::You);
                 }
-                "sync" => send(&app.webview, &app.poller.current(), false),
+                "sync" => {
+                    send(&app.webview, &app.poller.current(), false);
+                    app.show_today();
+                }
                 _ => {}
             },
             Event::UserEvent(AppEvent::Settings(message)) => app.change(&message),
@@ -606,7 +692,7 @@ pub fn run(config: Config) {
         let widget_tick = app
             .widget
             .as_mut()
-            .filter(|widget| widget.is_visible())
+            .filter(|widget| widget.is_active())
             .map(|widget| {
                 if Instant::now() >= next_tick {
                     widget.tick();
@@ -615,6 +701,16 @@ pub fn run(config: Config) {
 
                 next_tick
             });
+
+        if app.floating() && app.widget.as_ref().is_some_and(Widget::take_click) {
+            hide_at = None;
+
+            if app.window.is_visible() {
+                app.window.set_visible(false);
+            } else {
+                app.open_panel_nearby();
+            }
+        }
 
         *control_flow = match hide_at.into_iter().chain(widget_tick).min() {
             Some(at) => ControlFlow::WaitUntil(at),
@@ -625,9 +721,9 @@ pub fn run(config: Config) {
 
 /// Polls on a timer, and at once when the panel asks. A single thread, so two
 /// requests to Anthropic never overlap. Told to slow down, it waits longer.
-fn watch(config: Config, refresh: Receiver<()>, proxy: EventLoopProxy<AppEvent>) {
+fn watch(config: Config, refresh: Receiver<Ask>, proxy: EventLoopProxy<AppEvent>) {
     let poller = Poller::new(data_dir());
-    let mut asked = false;
+    let mut asked = None;
     let mut refusals = 0;
 
     loop {
@@ -641,7 +737,7 @@ fn watch(config: Config, refresh: Receiver<()>, proxy: EventLoopProxy<AppEvent>)
 
             result
         };
-        let snapshot = if asked {
+        let snapshot = if asked.is_some() {
             poller.poll(fetch)
         } else {
             poller.poll_if_stale(config.stale_after, fetch)
@@ -653,15 +749,26 @@ fn watch(config: Config, refresh: Receiver<()>, proxy: EventLoopProxy<AppEvent>)
             refusals = if wait.is_some() { refusals + 1 } else { 0 };
         }
 
-        if proxy.send_event(AppEvent::Usage(snapshot, asked)).is_err() {
+        let refreshed = asked == Some(Ask::You);
+        if proxy
+            .send_event(AppEvent::Usage(snapshot, refreshed))
+            .is_err()
+        {
             return;
         }
 
         let interval = pause(config.poll_interval, refusals, wait.unwrap_or(0));
-        asked = match refresh.recv_timeout(interval) {
-            Ok(()) => true,
-            Err(RecvTimeoutError::Timeout) => false,
-            Err(RecvTimeoutError::Disconnected) => return,
+        let until = Instant::now() + interval;
+        asked = loop {
+            match refresh.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                // Told to slow down, so the receipt gets the last reading.
+                Ok(Ask::Receipt) if refusals > 0 => {
+                    let _ = proxy.send_event(AppEvent::Usage(poller.current(), false));
+                }
+                Ok(ask) => break Some(ask),
+                Err(RecvTimeoutError::Timeout) => break None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         };
     }
 }
@@ -718,6 +825,11 @@ fn set_connected(settings: &Path, connected: bool) -> String {
     };
 
     outcome.unwrap_or_else(|error| error)
+}
+
+/// Receipts are on until turned off.
+fn wants_receipts() -> bool {
+    prefs::load(&data_dir())["receipts"] != false
 }
 
 fn chime() {
@@ -798,6 +910,7 @@ fn panel_html(
     look: &Look,
     outfits: &[Outfit],
     activity: Option<&Activity>,
+    today: &Value,
 ) -> String {
     include_str!("../assets/panel.html")
         .replace("__ART__", &look.mascot.svg())
@@ -805,6 +918,7 @@ fn panel_html(
         .replace("__LOOK__", &script_json(&look_json(look)))
         .replace("__USAGE__", &script_json(&snapshot.to_json()))
         .replace("__ACTIVITY__", &script_json(&activity_json(activity)))
+        .replace("__TODAY__", &script_json(today))
 }
 
 fn look_json(look: &Look) -> Value {
@@ -846,6 +960,14 @@ fn dress(webview: &WebView, look: &Look) {
 fn act(webview: &WebView, activity: Option<&Activity>) {
     let script = format!("window.act?.({})", script_json(&activity_json(activity)));
     let _ = webview.evaluate_script(&script);
+}
+
+/// Where the menu bar item is, and the part of its screen below the menu bar.
+fn item_frame(tray: &TrayIcon) -> Option<(NSRect, NSRect)> {
+    let mtm = MainThreadMarker::new()?;
+    let item = tray.ns_status_item()?.button(mtm)?.window()?;
+
+    Some((item.frame(), item.screen()?.visibleFrame()))
 }
 
 fn ns_window(window: &Window) -> &NSWindow {
@@ -891,14 +1013,48 @@ fn position_under(window: &Window, item_x: f64, item_width: f64) {
         return;
     };
 
-    let visible = screen.visibleFrame();
     let centre = (item_x + item_width / 2.0) / screen.backingScaleFactor();
+    place_under(window, centre, screen.visibleFrame());
+}
+
+/// Centre the panel on a point along the menu bar. `visible` is the part of the
+/// screen below it.
+fn place_under(window: &Window, centre: f64, visible: NSRect) {
     let x = (centre - WIDTH / 2.0)
         .min(visible.origin.x + visible.size.width - WIDTH)
         .max(visible.origin.x);
 
     // AppKit measures upwards from the bottom, so this is just below the bar.
     ns_window(window).setFrameTopLeftPoint(NSPoint::new(x, visible.origin.y + visible.size.height));
+}
+
+/// The top left corner of the panel when it opens by the mascot: over him, under
+/// him, or where there is no room for that, on the side with more.
+fn beside(mascot: NSRect, screen: NSRect) -> NSPoint {
+    let centre = mascot.origin.x + mascot.size.width / 2.0;
+    let (right, top) = (
+        screen.origin.x + screen.size.width,
+        screen.origin.y + screen.size.height,
+    );
+    let over = mascot.origin.y + mascot.size.height + GAP + HEIGHT;
+    let under = mascot.origin.y - GAP;
+    let mut x = centre - WIDTH / 2.0;
+
+    let y = if over <= top {
+        over
+    } else if under - HEIGHT >= screen.origin.y {
+        under
+    } else {
+        x = if centre > screen.origin.x + screen.size.width / 2.0 {
+            mascot.origin.x - WIDTH
+        } else {
+            mascot.origin.x + mascot.size.width
+        };
+
+        over.min(top)
+    };
+
+    NSPoint::new(x.min(right - WIDTH).max(screen.origin.x), y)
 }
 
 #[cfg(test)]
@@ -920,11 +1076,32 @@ mod tests {
             &look,
             &outfits,
             Some(&activity),
+            &json!({"receipts": [{"name": "</script><s>"}]}),
         );
 
         assert!(!html.contains("__"));
         assert!(!html.contains("</script><b>") && !html.contains("</script><i>"));
+        assert!(!html.contains("</script><s>"));
         assert!(html.contains("\\u003c/script>"));
+    }
+
+    #[test]
+    fn opens_by_the_mascot_without_covering_him() {
+        let rect = |x, y, width, height| {
+            NSRect::new(
+                NSPoint::new(x, y),
+                objc2_foundation::NSSize::new(width, height),
+            )
+        };
+        let tall = rect(0.0, 0.0, 1500.0, 1000.0);
+
+        let low = beside(rect(1400.0, 20.0, 88.0, 88.0), tall);
+        assert_eq!((low.x, low.y), (1500.0 - WIDTH, 108.0 + GAP + HEIGHT));
+        assert_eq!(beside(rect(700.0, 800.0, 88.0, 88.0), tall).y, 800.0 - GAP);
+
+        let short = rect(0.0, 0.0, 1500.0, 700.0);
+        let middle = beside(rect(1000.0, 300.0, 88.0, 88.0), short);
+        assert_eq!((middle.x, middle.y), (1000.0 - WIDTH, 700.0));
     }
 
     #[test]
