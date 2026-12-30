@@ -157,7 +157,7 @@ The finished app is about 2 MB and is written to:
 ```
 dist/
 ├── Claude Tracker.app
-└── Claude Tracker-1.0.0-aarch64.dmg
+└── Claude Tracker-1.1.0-aarch64.dmg
 ```
 
 To build for an Intel Mac:
