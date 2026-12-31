@@ -1,9 +1,9 @@
 cask "claude-tracker" do
   arch arm: "aarch64", intel: "x86_64"
 
-  version "1.1.0"
-  sha256 arm:   "20417b1b39bb79f3215c4deb1a1650870b09d132abc5604df4b6fc95e73882c7",
-         intel: "f5fb4abfc09dd4b7287243c3ca22ca00e58297097658960695f0c56e8ddfa640"
+  version "1.2.0"
+  sha256 arm:   "6501c44bca5677cfa8d035d707ac7258b6674a332329ac334d46550aa7599417",
+         intel: "e9403cbf524266b3791da40e781473df8920dbadb38248412a64e8e23949951a"
 
   url "https://github.com/BhargavDetroja/claude-tracker/releases/download/v#{version}/Claude.Tracker-#{version}-#{arch}.dmg"
   name "Claude Tracker"
