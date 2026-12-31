@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::client;
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
 pub enum Answer {
     Newer { version: String, page: String },

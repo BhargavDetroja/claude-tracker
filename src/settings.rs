@@ -8,9 +8,10 @@ use tao::window::{Window, WindowBuilder, WindowId};
 use wry::{WebView, WebViewBuilder};
 
 use crate::mascot::{Look, Mascot, Mood, Outfit, Palette, PALETTES};
+use crate::prizes::Shelf;
 
 const WIDTH: f64 = 740.0;
-const HEIGHT: f64 = 620.0;
+const HEIGHT: f64 = 760.0;
 
 /// Everything the window shows.
 pub struct State<'a> {
@@ -18,6 +19,7 @@ pub struct State<'a> {
     pub look: &'a Look,
     pub mascots: &'a [Mascot],
     pub outfits: &'a [Outfit],
+    pub shelf: &'a Shelf,
     pub connected: bool,
     /// Connected by an earlier version, which listened for less.
     pub outdated: bool,
@@ -67,7 +69,12 @@ impl State<'_> {
                     ..look.clone()
                 };
 
-                json!({"id": outfit.id, "label": outfit.label, "picture": worn.picture(Mood::Awake)})
+                json!({
+                    "id": outfit.id,
+                    "label": outfit.label,
+                    "picture": worn.picture(Mood::Awake),
+                    "locked": self.shelf.locked(&outfit.id),
+                })
             })
             .collect();
         let colours: Vec<Value> = PALETTES
@@ -190,6 +197,7 @@ mod tests {
             look: &look,
             mascots: &mascots,
             outfits: &outfits,
+            shelf: &Shelf::load(Path::new("/nonexistent"), &[]),
             connected: false,
             outdated: false,
             sound: false,
@@ -204,7 +212,9 @@ mod tests {
         let data = state.to_json();
 
         assert_eq!(data["mode"], "widget");
-        assert_eq!(data["outfits"].as_array().unwrap().len(), 6);
+        assert_eq!(data["outfits"].as_array().unwrap().len(), 11);
+        assert_eq!(data["outfits"][3]["locked"], Value::Null);
+        assert_eq!(data["outfits"][6]["locked"], "Finish a task");
         assert_eq!(data["unavailable"], json!(["login", "connect"]));
         let html = state.html();
         assert!(!html.contains("__STATE__") && !html.contains("</script><b>"));

@@ -157,6 +157,7 @@ pub struct Slip {
     small: bool,
     /// The task it is for.
     bill: Option<Bill>,
+    prize: Option<&'static str>,
 }
 
 impl Slip {
@@ -172,6 +173,7 @@ impl Slip {
             until: None,
             small: false,
             bill: None,
+            prize: None,
         }
     }
 
@@ -179,12 +181,14 @@ impl Slip {
         self.until.is_some()
     }
 
-    /// Print a new receipt. A small task does not take the place of a full one.
-    pub fn print(&mut self, receipt: &Receipt) {
-        if receipt.is_small() && self.is_out() && !self.small {
+    /// Print a new receipt, with the name of an outfit if it won one. A small
+    /// task does not take the place of a full one, unless it did.
+    pub fn print(&mut self, receipt: &Receipt, prize: Option<&'static str>) {
+        if receipt.is_small() && prize.is_none() && self.is_out() && !self.small {
             return;
         }
 
+        self.prize = prize;
         self.view.ivars().printed.set(0);
         self.view.ivars().clicked.set(false);
         self.write(receipt);
@@ -198,7 +202,7 @@ impl Slip {
     }
 
     fn write(&mut self, receipt: &Receipt) {
-        let lines = layout(receipt);
+        let lines = layout(receipt, self.prize);
         // SAFETY: the attributes pair AppKit's keys with their types.
         let across = unsafe {
             NSString::from_str(&"0".repeat(COLUMNS))
@@ -211,7 +215,7 @@ impl Slip {
         );
         *self.view.ivars().lines.borrow_mut() = lines;
         self.view.setNeedsDisplay(true);
-        self.small = receipt.is_small();
+        self.small = receipt.is_small() && self.prize.is_none();
         self.bill = Some(receipt.bill.clone());
         self.until = Some(Instant::now() + if self.small { SMALL_LASTS } else { LASTS });
     }
@@ -262,11 +266,23 @@ impl Slip {
     }
 }
 
-fn layout(receipt: &Receipt) -> Vec<(String, Tone)> {
+fn layout(receipt: &Receipt, prize: Option<&str>) -> Vec<(String, Tone)> {
+    let centred = |words: &str, tone| (format!("{words:^COLUMNS$}"), tone);
+    let won = prize.into_iter().flat_map(|prize| {
+        [
+            ("-".repeat(COLUMNS), Tone::Muted),
+            centred("You won an outfit!", Tone::Plain),
+            centred(prize, Tone::Bold),
+            centred("Wear it in Settings", Tone::Muted),
+        ]
+    });
+
     if receipt.is_small() {
         let words = format!("Done, {}", receipt.time());
 
-        return vec![(format!("{words:^COLUMNS$}"), Tone::Bold)];
+        return std::iter::once(centred(&words, Tone::Bold))
+            .chain(won)
+            .collect();
     }
 
     let row = |name: &str, value: &str| {
@@ -297,6 +313,7 @@ fn layout(receipt: &Receipt) -> Vec<(String, Tone)> {
             .footnote()
             .map(|note| (format!("{note:>COLUMNS$}"), Tone::Muted)),
     );
+    lines.extend(won);
 
     lines
 }
@@ -342,7 +359,7 @@ mod tests {
 
     #[test]
     fn lines_up_its_columns() {
-        let lines = layout(&Receipt {
+        let receipt = Receipt {
             bill: Bill {
                 project: "a-project-with-a-very-long-name".to_string(),
                 tally: Tally {
@@ -354,7 +371,8 @@ mod tests {
                 others: 2,
             },
             share: Share::Percent(9.2),
-        });
+        };
+        let lines = layout(&receipt, Some("Golden crown"));
 
         assert!(lines
             .iter()

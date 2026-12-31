@@ -150,9 +150,22 @@
         /* Says that there is more to see. */
         button.today-row:not(:disabled)::after { content: "›"; color: var(--muted); }
 
+        /* The weekly card, and what to do with it. */
+        .week {
+            position: fixed; inset: 0; display: none; flex-direction: column; align-items: center;
+            gap: 9px; padding: 16px; background: var(--bg); font-size: 11px;
+        }
+        .week[data-open="true"] { display: flex; }
+        .week canvas { width: 308px; height: 385px; flex: none; }
+        .week label { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+        .week input { margin: 0; accent-color: var(--clay); }
+        .week .said { min-height: 34px; text-align: center; }
+        .week .said b { display: block; font-size: 13px; }
+        .buttons { display: flex; gap: 8px; }
+
         /* A receipt opened from the list, on the same paper as the slip. */
         .counter {
-            position: fixed; inset: 0; display: none; place-items: center;
+            position: fixed; inset: 0; display: none; place-content: center; justify-items: center; gap: 14px;
             background: rgba(0, 0, 0, .45);
         }
         .counter[data-open="true"] { display: grid; }
@@ -169,6 +182,14 @@
         .paper .rule { border-top: 1px dashed #6F6B62; margin: 7px 0; }
         .paper .total { font-weight: 600; }
         .paper .note { color: #6F6B62; text-align: right; }
+
+        /* What to do with the open receipt. */
+        .sharing { display: grid; justify-items: center; gap: 8px; padding: 10px 14px; background: #1A1A18; font-size: 11px; color: #FBF9F3; }
+        .sharing .refresh { background: #FBF9F3; color: #1A1A18; }
+        .sharing .refresh:hover { background: #E6E3DA; }
+        .sharing label { display: flex; align-items: center; gap: 6px; }
+        .sharing label[hidden] { display: none; }
+        .sharing input { margin: 0; accent-color: var(--clay); }
 
         footer {
             margin-top: auto; padding-top: 10px;
@@ -220,6 +241,7 @@
             <div class="value" id="five-hour-value">—</div>
             <div class="caption">5-hour session &middot; <span id="five-hour-reset">—</span></div>
             <div class="forecast" id="forecast"></div>
+            <div class="caption" id="room" title="From what your latest tasks took. A guess, not a promise."></div>
         </div>
 
         <div class="weekly">
@@ -245,18 +267,46 @@
 
         <footer>
             <span id="updated">—</span>
-            <button class="refresh" id="refresh" type="button">Refresh</button>
+            <span class="buttons">
+                <button class="refresh" id="my-week" type="button">My week</button>
+                <button class="refresh" id="refresh" type="button">Refresh</button>
+            </span>
         </footer>
+    </div>
+
+    <div class="week" id="week" data-open="false" role="dialog" aria-label="My week">
+        <canvas id="card" width="1080" height="1350" role="img" aria-label="A card about your week"></canvas>
+        <label><input type="checkbox" id="name-project"> Show my top project's name</label>
+        <div class="buttons">
+            <button class="refresh" id="copy-card" type="button">Copy image</button>
+            <button class="refresh" id="save-card" type="button">Save image</button>
+            <button class="refresh" id="close-card" type="button">Close</button>
+        </div>
+        <div class="said" id="said" role="status"></div>
     </div>
 
     <div class="counter" id="counter" data-open="false">
         <div class="paper" id="paper" role="dialog" aria-label="Receipt"></div>
+        <div class="sharing" id="sharing">
+            <button class="refresh" id="copy-receipt" type="button">Copy image</button>
+            <label id="name-receipt-label"><input type="checkbox" id="name-receipt"> Show the project's name</label>
+        </div>
     </div>
 
     <script>
         const el = {
             counter: document.getElementById('counter'),
+            week: document.getElementById('week'),
+            card: document.getElementById('card'),
+            myWeek: document.getElementById('my-week'),
+            nameProject: document.getElementById('name-project'),
+            said: document.getElementById('said'),
             paper: document.getElementById('paper'),
+            sharing: document.getElementById('sharing'),
+            copyReceipt: document.getElementById('copy-receipt'),
+            nameReceipt: document.getElementById('name-receipt'),
+            nameReceiptLabel: document.getElementById('name-receipt-label'),
+            room: document.getElementById('room'),
             panel: document.getElementById('panel'),
             mascot: document.getElementById('mascot'),
             stage: document.querySelector('.stage'),
@@ -282,6 +332,7 @@
         let usage = __USAGE__;
         let activity = __ACTIVITY__;
         let worn = {};
+        let week = null;
         /* What his eyes do in each mood; anything else keeps them open. */
         const EYES = { asleep: 'shut', thinking: 'up', working: 'down', writing: 'down', running: 'down', done: 'happy' };
 
@@ -416,7 +467,12 @@
         }
 
         /** Put a receipt, for a task, a project or the day, on the counter. A click or Escape takes it away. */
-        function unroll(receipt) {
+        function unroll(receipt, kind) {
+            unroll.open = { ...receipt, kind };
+            el.nameReceipt.checked = false;
+            el.nameReceiptLabel.hidden = kind === 'day';
+            el.copyReceipt.textContent = 'Copy image';
+
             const part = (kind, ...inside) => {
                 const box = document.createElement('div');
                 box.className = kind;
@@ -441,12 +497,164 @@
             el.counter.dataset.open = 'false';
         }
 
+        /** A paper receipt, 1080 by 1350, the shape social sites like, with him on it, dressed as he is. */
+        function drawPaper(canvas, { title, under, rows, total, note }) {
+            const pen = canvas.getContext('2d');
+            const font = (size, weight = 400) => {
+                pen.font = weight + ' ' + size + 'px ui-monospace, "SF Mono", Menlo, monospace';
+            };
+
+            const [left, right] = [130, 950];
+            const height = 762 + rows.length * 62 + (total ? 98 : 0) + (note ? 46 : 0);
+            const top = (1350 - height) / 2;
+
+            pen.fillStyle = worn.colour;
+            pen.fillRect(0, 0, 1080, 1350);
+
+            /* The paper, torn at both ends. */
+            const teeth = 41;
+            const step = (right - left) / teeth;
+            pen.beginPath();
+            for (let tooth = 0; tooth <= teeth; tooth++) pen.lineTo(left + tooth * step, top + (tooth % 2 ? 14 : 0));
+            for (let tooth = teeth; tooth >= 0; tooth--) pen.lineTo(left + tooth * step, top + height - (tooth % 2 ? 14 : 0));
+            pen.closePath();
+            pen.fillStyle = '#FBF9F3';
+            pen.fill();
+
+            const [near, far] = [left + 64, right - 64];
+            const rule = (y) => {
+                pen.strokeStyle = '#6F6B62';
+                pen.lineWidth = 3;
+                pen.setLineDash([12, 9]);
+                pen.beginPath();
+                pen.moveTo(near, y);
+                pen.lineTo(far, y);
+                pen.stroke();
+            };
+            const row = ([name, value], y, weight) => {
+                pen.fillStyle = '#1A1A18';
+                font(38, weight);
+                pen.textAlign = 'left';
+                pen.fillText(name, near, y);
+                font(38, 700);
+                pen.textAlign = 'right';
+                pen.fillText(fit(pen, String(value), far - near - 290), far, y);
+            };
+
+            pen.textAlign = 'center';
+            pen.fillStyle = '#1A1A18';
+            font(48, 700);
+            pen.fillText(title, 540, top + 104);
+            pen.fillStyle = '#6F6B62';
+            font(32);
+            pen.fillText(under, 540, top + 156);
+
+            /* Two rows of hat fit above him. */
+            const cell = 24;
+            for (const [x, y, colour] of worn.squares) {
+                pen.fillStyle = colour;
+                pen.fillRect(540 + (x - 8) * cell, top + 246 + y * cell, cell, cell);
+            }
+
+            rule(top + 620);
+            rows.forEach((each, index) => row(each, top + 682 + index * 62, 400));
+
+            let y = top + 682 + rows.length * 62;
+            if (total) {
+                rule(y - 18);
+                row(total, y + 44, 700);
+                y += 98;
+            }
+            if (note) {
+                pen.fillStyle = '#6F6B62';
+                font(30);
+                pen.textAlign = 'right';
+                pen.fillText(note, far, y - 8);
+            }
+
+            rule(top + height - 98);
+            pen.textAlign = 'center';
+            pen.fillStyle = '#6F6B62';
+            font(27);
+            pen.fillText('github.com/BhargavDetroja/claude-tracker', 540, top + height - 46);
+        }
+
+        function drawCard() {
+            const rows = [
+                ['Tasks', week.tasks],
+                ['Time', week.time],
+                ['Edits', week.edits],
+                ['Test runs', week.tests],
+                ['Active days', week.days + ' of 7'],
+            ].filter(([, value]) => value !== 0);
+            if (el.nameProject.checked && week.top) rows.push(['Top project', week.top]);
+
+            drawPaper(el.card, { title: 'MY WEEK WITH CLAUDE', under: week.from + ' – ' + week.to, rows });
+        }
+
+        /** The receipt that is open, as a picture. A project is only named if asked for. */
+        function drawReceipt() {
+            const { kind, name, at, items, total, note } = unroll.open;
+            const canvas = document.createElement('canvas');
+            canvas.width = 1080;
+            canvas.height = 1350;
+            drawPaper(canvas, {
+                title: { task: 'ONE TASK WITH CLAUDE', project: 'ONE PROJECT TODAY', day: 'MY DAY WITH CLAUDE' }[kind],
+                under: week.to + (at ? ', ' + at : ''),
+                rows: [...(kind !== 'day' && el.nameReceipt.checked ? [['Project', name]] : []), ...items],
+                total,
+                note,
+            });
+
+            return canvas;
+        }
+
+        /** Called by the app once the receipt is copied, or could not be. */
+        function receiptCopied(words) {
+            el.copyReceipt.textContent = words;
+        }
+
+        /** Words cut short to a width. */
+        function fit(pen, words, width) {
+            if (pen.measureText(words).width <= width) return words;
+            while (words && pen.measureText(words + '…').width > width) words = words.slice(0, -1);
+            return words + '…';
+        }
+
+        function closeCard() {
+            el.week.dataset.open = 'false';
+        }
+
+        /** Called by the app once the card is copied or saved. */
+        function shared(answer) {
+            const won = document.createElement('b');
+            won.textContent = answer.prize ? 'You won: ' + answer.prize + '! Wear it in Settings.' : '';
+            el.said.replaceChildren(answer.words, won);
+        }
+
+        el.myWeek.addEventListener('click', () => {
+            el.nameProject.checked = false;
+            el.said.textContent = 'Share it and win an outfit.';
+            el.week.dataset.open = 'true';
+            drawCard();
+        });
+        el.nameProject.addEventListener('change', drawCard);
+        document.getElementById('close-card').addEventListener('click', closeCard);
+        for (const how of ['copy', 'save']) {
+            document.getElementById(how + '-card').addEventListener('click', () =>
+                window.ipc.postMessage('card ' + how + ' ' + el.card.toDataURL('image/png')));
+        }
+
         /* The torn edge: teeth 5px deep along the bottom. */
         el.paper.style.clipPath = 'polygon(0 0, 100% 0, ' + Array.from({ length: 47 }, (_, tooth) =>
             (100 - tooth * 100 / 46) + '% ' + (tooth % 2 ? 'calc(100% - 5px)' : '100%')).join(', ') + ')';
         el.counter.addEventListener('click', rollUp);
+        el.sharing.addEventListener('click', (event) => event.stopPropagation());
+        el.nameReceipt.addEventListener('change', () => { el.copyReceipt.textContent = 'Copy image'; });
+        el.copyReceipt.addEventListener('click', () =>
+            window.ipc.postMessage('receipt ' + drawReceipt().toDataURL('image/png')));
         document.addEventListener('keydown', (event) => {
-            if (event.key === 'Escape') rollUp();
+            if (event.key === 'Escape') { rollUp(); closeCard(); }
         });
 
         /** Called by the app when a task ends, its share is known, or on "sync". */
@@ -457,8 +665,12 @@
             if (JSON.stringify(day) === today.shown) return;
             today.shown = JSON.stringify(day);
 
+            week = day.week;
+            el.room.textContent = day.room || '';
+            el.myWeek.disabled = !week || week.tasks === 0;
+            if (el.week.dataset.open === 'true') drawCard();
             el.todayHead.disabled = total.tasks === 0;
-            el.todayHead.onclick = () => unroll({ ...total, name: 'Today' });
+            el.todayHead.onclick = () => unroll({ ...total, name: 'Today' }, 'day');
 
             if (total.tasks === 0) {
                 const empty = document.createElement('div');
@@ -477,13 +689,13 @@
             each.append(...receipts.map((receipt) => row(
                 [['muted', receipt.at], ['name', receipt.name], ['muted', receipt.time], ['share', receipt.share]],
                 receipt.steps,
-                () => unroll(receipt),
+                () => unroll(receipt, 'task'),
             )));
             el.todayList.replaceChildren(
                 ...projects.map((project) => row(
                     [['name', project.name], ['muted', count(project.tasks) + ' · ' + project.time], ['share', project.share]],
                     project.name,
-                    () => unroll(project),
+                    () => unroll(project, 'project'),
                 )),
                 each,
             );
@@ -523,7 +735,7 @@
 
         // Catch up the moment the panel is reopened, then keep checking while it is.
         document.addEventListener('visibilitychange', function () {
-            if (document.hidden) rollUp();
+            if (document.hidden) { rollUp(); closeCard(); }
             else syncFromCache();
         });
         window.addEventListener('focus', syncFromCache);

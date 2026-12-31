@@ -786,6 +786,20 @@ impl Look {
         }
     }
 
+    /// Every square of him in one mood, back to front, for the weekly card.
+    pub fn squares(&self, mood: Mood) -> Vec<Paint> {
+        let body = self.mascot.cells.iter();
+
+        body.map(|cell| (cell.x as i32, cell.y as i32, self.palette.body))
+            .chain(
+                self.eyes(mood.eyes())
+                    .into_iter()
+                    .map(|(x, y)| (x, y, EYE_INK)),
+            )
+            .chain(self.outfit.cells(0).iter().copied())
+            .collect()
+    }
+
     /// A still picture of him in one mood, as a whole SVG.
     pub fn picture(&self, mood: Mood) -> String {
         let body: Vec<(i32, i32)> = self
@@ -811,12 +825,21 @@ impl Look {
     }
 }
 
-const BUILT_IN_OUTFITS: [(&str, &str); 5] = [
+const BUILT_IN_OUTFITS: [(&str, &str); 10] = [
     ("hat", include_str!("../assets/outfits/hat.txt")),
     ("glasses", include_str!("../assets/outfits/glasses.txt")),
     ("crown", include_str!("../assets/outfits/crown.txt")),
     ("nightcap", include_str!("../assets/outfits/nightcap.txt")),
     ("propeller", include_str!("../assets/outfits/propeller.txt")),
+    // These are won; see `prizes.rs`.
+    ("party", include_str!("../assets/outfits/party.txt")),
+    (
+        "headphones",
+        include_str!("../assets/outfits/headphones.txt"),
+    ),
+    ("unicorn", include_str!("../assets/outfits/unicorn.txt")),
+    ("astronaut", include_str!("../assets/outfits/astronaut.txt")),
+    ("golden", include_str!("../assets/outfits/golden.txt")),
 ];
 
 /// The text files in a folder, by name. Anything large is not a drawing.
@@ -1045,7 +1068,7 @@ mod tests {
     fn fits_every_outfit_in_the_room_above_him() {
         let outfits = outfits(Path::new("/nonexistent"), |why| panic!("{why}"));
 
-        assert_eq!(outfits.len(), 6);
+        assert_eq!(outfits.len(), 11);
         for outfit in &outfits[1..] {
             assert!(outfit
                 .cells(0)

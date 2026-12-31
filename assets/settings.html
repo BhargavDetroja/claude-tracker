@@ -28,7 +28,7 @@
         * { box-sizing: border-box; }
 
         body {
-            margin: 0; padding: 16px 18px 20px;
+            margin: 0; padding: 16px 18px 60px;
             background: var(--bg); color: var(--ink);
             font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
             -webkit-font-smoothing: antialiased;
@@ -56,9 +56,16 @@
         .modes button { flex: 1; padding: 7px; }
 
         .tiles { display: flex; flex-wrap: wrap; gap: 8px; }
-        .tiles button { width: 79px; padding: 6px 4px 4px; font-size: 11px; }
+        .tiles button { width: 74px; padding: 6px 1px 4px; font-size: 10.5px; }
         .tiles svg { width: 48px; height: 44px; display: block; margin: 0 auto 2px; }
         .tiles span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+        /* Not won yet: only its shape shows. */
+        .tiles .locked svg { filter: brightness(0); opacity: .28; }
+        .tiles .locked span { color: var(--muted); }
+        @media (prefers-color-scheme: dark) { .tiles .locked svg { filter: brightness(0) invert(1); } }
+
+        .hint { margin-top: 8px; font-size: 11px; color: var(--muted); }
 
         .swatches { display: flex; gap: 12px; align-items: center; }
         .swatches button { width: 28px; height: 28px; padding: 0; border-radius: 50%; border: 0; }
@@ -87,6 +94,15 @@
         .columns h2:first-child { margin-top: 0; }
         @media (max-width: 620px) { .columns { grid-template-columns: minmax(0, 1fr); } }
 
+        /* Always in view, whatever the size of the window. */
+        .star {
+            position: fixed; left: 0; right: 0; bottom: 0; padding: 8px 18px;
+            display: flex; align-items: center; justify-content: center; gap: 12px;
+            background: var(--card); border-top: 1px solid var(--line);
+            color: var(--muted); font-size: 12px;
+        }
+        .star b { color: #E0A92E; font-weight: 400; }
+
         footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
         footer span { flex: 1; color: var(--muted); font-size: 11px; }
     </style>
@@ -110,7 +126,10 @@
     </div>
 
     <h2>Outfit</h2>
-    <div class="card tiles" id="outfits"></div>
+    <div class="card">
+        <div class="tiles" id="outfits"></div>
+        <div class="hint" id="locked-hint">Greyed-out ones are prizes. Click one to see how to win it.</div>
+    </div>
 
     </div>
     <div>
@@ -161,6 +180,11 @@
     </div>
 
 
+    <div class="star">
+        <span>Enjoying Claude Tracker? It is free and open source.</span>
+        <button type="button" data-do="star"><b>★</b> Star on GitHub</button>
+    </div>
+
     <script>
         const tell = (what, value) => window.ipc.postMessage(JSON.stringify({ what, value }));
         const byId = (id) => document.getElementById(id);
@@ -194,8 +218,17 @@
             }));
 
             for (const [kind, plural] of [['mascot', 'mascots'], ['outfit', 'outfits']]) {
-                byId(plural).replaceChildren(...state[plural].map((one) =>
-                    tile(one.picture, one.label, one.id === state[kind], () => tell(kind, one.id))));
+                byId(plural).replaceChildren(...state[plural].map((one) => {
+                    const button = tile(one.picture, one.label, one.id === state[kind], () => tell(kind, one.id));
+
+                    if (one.locked) {
+                        button.classList.add('locked');
+                        button.title = one.label + '. To win it: ' + one.locked + '.';
+                        button.setAttribute('aria-label', button.title);
+                    }
+
+                    return button;
+                }));
             }
 
             byId('colours').replaceChildren(...state.colours.map((one) => {
@@ -218,6 +251,7 @@
                 box.disabled = state.unavailable.includes(box.dataset.set);
             });
 
+            byId('locked-hint').hidden = !state.outfits.some((one) => one.locked);
             byId('note').textContent = state.note;
             byId('version').textContent = 'Version ' + state.version;
             byId('download').hidden = !state.download;
