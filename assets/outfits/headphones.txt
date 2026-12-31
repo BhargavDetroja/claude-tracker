@@ -1,0 +1,13 @@
+name = Headphones
+top = 0
+K = #4A4A55
+G = #7F7F8E
+C = #35C2B0
+
+....KKKKKKKK....
+...KKGGGGGGKK...
+..KK........KK..
+..K..........K..
+.CK..........KC.
+.CC..........CC.
+.CC..........CC.

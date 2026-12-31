@@ -187,7 +187,7 @@ struct Content {
     mood: Mood,
     /// The second line is a warning about the pace.
     warning: bool,
-    lines: [String; 3],
+    lines: [String; 4],
 }
 
 struct Ivars {
@@ -328,10 +328,11 @@ impl WidgetView {
             };
             let ink = pick(0x1A1A18, 0xF2F0EA);
             let muted = pick(0x6F6B62, 0x918C82);
-            let [first, second, third] = &content.lines;
+            let [first, second, third, fourth] = &content.lines;
 
-            // The three lines sit in the middle of the card.
-            let down = (SIDE - 64.0) / 2.0;
+            // The lines sit in the middle of the card, whether three or four.
+            let height = if fourth.is_empty() { 64.0 } else { 78.0 };
+            let down = (SIDE - height) / 2.0;
 
             text(first, text_x, down + 11.0, 12.0, true, &ink);
             let warning = colour(0xC96442);
@@ -339,6 +340,7 @@ impl WidgetView {
 
             text(second, text_x, down + 27.0, 10.5, content.warning, tone);
             text(third, text_x, down + 41.0, 10.5, false, &muted);
+            text(fourth, text_x, down + 55.0, 10.5, false, &muted);
         }
 
         let pose = ivars.pose.get();
@@ -430,6 +432,8 @@ pub struct Widget {
     /// Bottom left corner of the widget at rest.
     origin: NSPoint,
     snapshot: Snapshot,
+    /// How many more tasks fit in the session, in words.
+    room: Option<String>,
     activity: Option<Activity>,
     started: Instant,
     opened: Option<Instant>,
@@ -469,6 +473,7 @@ impl Widget {
             visible: saved["mode"] == "widget",
             origin,
             snapshot,
+            room: None,
             activity: None,
             started: Instant::now(),
             opened: None,
@@ -524,7 +529,13 @@ impl Widget {
         );
     }
 
-    pub fn update(&mut self, snapshot: Snapshot) {
+    /// A new reading, and how many more tasks fit in the session, in words.
+    pub fn receive(&mut self, snapshot: Snapshot, room: Option<String>) {
+        self.room = room;
+        self.update(snapshot);
+    }
+
+    fn update(&mut self, snapshot: Snapshot) {
         let content = Content {
             percent: snapshot.five_hour_percent,
             mood: self
@@ -532,7 +543,7 @@ impl Widget {
                 .as_ref()
                 .map_or_else(|| snapshot.mood(), |activity| activity.state.mood()),
             warning: snapshot.limit_at.is_some(),
-            lines: lines(&snapshot, Utc::now()),
+            lines: lines(&snapshot, self.room.as_deref(), Utc::now()),
         };
         self.snapshot = snapshot;
         *self.view.ivars().content.borrow_mut() = content;
@@ -556,12 +567,18 @@ impl Widget {
 
     /// Hand over the receipt for a finished task: from the mascot, or while he
     /// is away from the menu bar item, given as its frame and its screen's.
-    pub fn hand_over(&mut self, receipt: &Receipt, item: Option<(NSRect, NSRect)>) {
+    /// `prize` is the outfit it won, if any.
+    pub fn hand_over(
+        &mut self,
+        receipt: &Receipt,
+        prize: Option<&'static str>,
+        item: Option<(NSRect, NSRect)>,
+    ) {
         if self.visible {
-            self.slip.print(receipt);
+            self.slip.print(receipt, prize);
             self.follow();
         } else if let Some((item, screen)) = item {
-            self.slip.print(receipt);
+            self.slip.print(receipt, prize);
             self.slip.place(item, Some(screen), slip::UNDER_ITEM);
         } else {
             return;
@@ -796,8 +813,8 @@ pub fn floating_panel(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSPanel>
     panel
 }
 
-/// The card's three lines of text.
-fn lines(snapshot: &Snapshot, now: DateTime<Utc>) -> [String; 3] {
+/// The card's lines of text. The last is empty if there is nothing to say.
+fn lines(snapshot: &Snapshot, room: Option<&str>, now: DateTime<Utc>) -> [String; 4] {
     let percent = |value: Option<f64>| match value {
         Some(value) => format!("{}%", value.round()),
         None => "—".to_string(),
@@ -828,6 +845,7 @@ fn lines(snapshot: &Snapshot, now: DateTime<Utc>) -> [String; 3] {
         format!("Session {}{stale}", percent(snapshot.five_hour_percent)),
         resets,
         week,
+        room.unwrap_or_default().to_string(),
     ]
 }
 
@@ -1110,10 +1128,10 @@ mod tests {
 
     #[test]
     fn says_when_there_is_no_reading_or_it_is_old() {
-        let empty = lines(&Snapshot::unavailable("x"), Utc::now());
-        assert_eq!(empty, ["Session — · stale", "no reading yet", "Week —"]);
+        let empty = lines(&Snapshot::unavailable("x"), None, Utc::now());
+        assert_eq!(empty, ["Session — · stale", "no reading yet", "Week —", ""]);
 
         let stale = Snapshot::from_api_response(&usage_payload(42.0, 13.0)).mark_stale("x");
-        assert_eq!(lines(&stale, Utc::now())[0], "Session 42% · stale");
+        assert_eq!(lines(&stale, None, Utc::now())[0], "Session 42% · stale");
     }
 }

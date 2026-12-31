@@ -1,0 +1,41 @@
+# A full suit, short of his hands and feet, which move. The light on the chest
+# blinks.
+name = Astronaut
+top = -1
+W = #EDF1F6
+S = #A3AFBF
+D = #5B6778
+C = #BFE6FA
+R = #E5484D
+G = #4CB56B
+K = #7A2A2C
+
+.....SSSSSS.....
+...SSWWWWWWSS...
+..SWWWWWWWWWWS..
+..SWWSSSSSSWWS..
+.SSW.......CWSS.
+.DSW........WSD.
+.DSW........WSD.
+..SWW......WWS..
+...SWSSSSSSWS...
+...WWWWWWWWWW...
+...WWSRSGSWWW...
+...WWSSSSSWWW...
+...WW.WW.WW.WW..
+...SS.SS.SS.SS..
+---
+.....SSSSSS.....
+...SSWWWWWWSS...
+..SWWWWWWWWWWS..
+..SWWSSSSSSWWS..
+.SSW.......CWSS.
+.DSW........WSD.
+.DSW........WSD.
+..SWW......WWS..
+...SWSSSSSSWS...
+...WWWWWWWWWW...
+...WWSKSGSWWW...
+...WWSSSSSWWW...
+...WW.WW.WW.WW..
+...SS.SS.SS.SS..

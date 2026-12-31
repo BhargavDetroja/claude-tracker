@@ -31,6 +31,8 @@ creature who reacts to your work.
   allowance, each with a live countdown to the moment it resets.
 - **At a glance.** The menu bar icon fills as you spend, with the exact figure
   beside it. You never have to open anything to know where you stand.
+- **How much is left, in tasks.** "Room for about 4 more tasks", worked out from
+  what your latest ones took.
 - **Tells you in time.** Notifications at 75% and 90%, another when your
   session resets, and a forecast of when you will hit the limit at your current
   pace.
@@ -56,6 +58,8 @@ creature who reacts to your work.
 - **Lives in the menu bar or floats.** As a floating widget he stays above your
   other windows. Point at him for your figures, click him for the panel, and
   drag him anywhere. Right-click to switch between the two.
+- **Wins outfits.** Finish tasks, come back on different days or share your week
+  to win a unicorn horn, a space suit and more. [See them all](#outfits-to-win).
 - **Has his moods.** He waves hello, dozes when nothing is being used, breaks a
   sweat as the session runs out, and takes the odd coffee break. Choose his hat
   and colour, or [draw your own](#draw-your-own).
@@ -78,6 +82,7 @@ creature who reacts to your work.
 - [The first launch](#the-first-launch)
 - [Connect Claude Code](#connect-claude-code)
 - [Receipts](#receipts)
+- [Outfits to win](#outfits-to-win)
 - [Draw your own](#draw-your-own)
 - [Configuration](#configuration)
 - [How it works](#how-it-works)
@@ -142,6 +147,18 @@ Download the `.dmg` for your Mac from
 `aarch64` for Apple silicon, `x86_64` for Intel. It is not notarized, so see
 [The first launch](#the-first-launch).
 
+Or use [Homebrew](https://brew.sh), which also keeps it up to date with
+`brew upgrade`:
+
+```bash
+brew tap bhargavdetroja/claude-tracker https://github.com/BhargavDetroja/claude-tracker
+brew install --cask bhargavdetroja/claude-tracker/claude-tracker
+```
+
+If the app is already in Applications, quit it and delete it first. Your settings
+and receipts stay. macOS asks about the [first launch](#the-first-launch) either
+way.
+
 Or build it yourself, which takes about a minute and produces an app macOS opens
 without any warning.
 
@@ -157,7 +174,7 @@ The finished app is about 2 MB and is written to:
 ```
 dist/
 ├── Claude Tracker.app
-└── Claude Tracker-1.1.0-aarch64.dmg
+└── Claude Tracker-1.2.0-aarch64.dmg
 ```
 
 To build for an Intel Mac:
@@ -178,7 +195,8 @@ to reclaim it; `dist/` is not touched.
 
 ## The first launch
 
-If you download a build rather than making one yourself, macOS will say it
+If you download a build, or install it with Homebrew, rather than making one
+yourself, macOS will say it
 **cannot check the app for malware**.
 
 That warning appears for any app Apple has not notarized, which requires a paid
@@ -187,9 +205,11 @@ receipt from Apple, not a finding about the app.
 
 To open it the first time:
 
-1. Right click `Claude Tracker.app` in Finder
-2. Choose **Open**
-3. Confirm
+1. Open `Claude Tracker.app` once and close the warning
+2. Go to **System Settings, Privacy & Security** and scroll down
+3. Choose **Open Anyway** and confirm
+
+On macOS 14 or earlier you can right click the app and choose **Open** instead.
 
 macOS remembers the decision and will not ask again.
 
@@ -235,6 +255,15 @@ Click a task, a project or **Today** itself for its paper. A task that you
 interrupt, or that ends in an error, gets no receipt. Untick **Receipts** in
 Settings to turn them off.
 
+**Copy one.** Open a receipt in the panel and choose **Copy image** for a picture
+to paste anywhere. It leaves the project's name out unless you tick the box.
+
+**Room for more.** Once five tasks have been measured, the panel and the floating
+widget's card say about how many more fit in the session: what is left, divided
+by the average of your latest 20 tasks. It is a guess, since a big task takes
+more than an average one. It says nothing once 90% of the week is spent, because
+the week may then run out first.
+
 **Why it says "about".** The share is your usage after the task less your usage
 before it, so it includes anything else your account did in that time. The
 receipt says so when other Claude Code tasks were running. Those tasks each see
@@ -247,6 +276,36 @@ for each step, such as `edit` or `test`. Finished receipts are kept for a month 
 `~/Library/Application Support/claude-tracker/receipts.json`. They hold the
 project folder's name, times and counts, never prompts, commands or file
 contents, and they stay on your Mac.
+
+---
+
+## Outfits to win
+
+<p align="center">
+  <img src="assets/prizes.png" width="680" alt="The mascot in a party hat, headphones, a unicorn horn and mane, a space suit and a golden crown.">
+</p>
+
+| Outfit | How to win it |
+| --- | --- |
+| Party hat | Finish a task |
+| Headphones | Finish tasks on 5 days |
+| Unicorn | Share a weekly card |
+| Astronaut | Finish 100 tasks |
+| Golden crown | Share a card in 4 different weeks |
+
+None of them is for using up more of your limit. The receipt tells you when you
+have won one, and it stays won. Tasks count while **Receipts** is ticked in
+Settings.
+
+<p align="center">
+  <img src="assets/card.png" width="300" alt="A weekly card: the mascot as a unicorn over a paper receipt with the week's tasks, time, edits, test runs and active days.">
+</p>
+
+**The weekly card.** Open the panel and choose **My week** for a picture of your
+last seven days, with the mascot dressed as he is. Copy it, or save it to
+`Pictures/Claude Tracker`. It leaves your project's name out unless you tick the
+box, and the app never posts it or sends it anywhere: copying or saving it is
+what counts as sharing.
 
 ---
 
@@ -347,6 +406,8 @@ src/
 ├── settings.rs      the Settings window
 ├── bubble.rs        the speech bubble
 ├── receipt.rs       what a finished task took
+├── prizes.rs        outfits to win, and how far along they are
+├── card.rs          copies or saves the weekly card, copies a receipt
 ├── ledger.rs        keeps receipts and adds up the day
 ├── slip.rs          the paper slip it is printed on
 ├── crew.rs          helper mascots for sub-agents
@@ -371,6 +432,7 @@ assets/settings.html the Settings window
 assets/mascots/      the built-in mascot
 assets/outfits/      the built-in outfits
 scripts/build-app.sh makes the .app and .dmg
+Casks/               what Homebrew installs, updated by each release
 ```
 
 ---

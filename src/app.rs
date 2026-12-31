@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSEvent, NSMenu, NSScreen, NSSound, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
@@ -27,6 +27,7 @@ use wry::{WebView, WebViewBuilder};
 
 use crate::activity::{self, Activity, Report, Tracker};
 use crate::alerts::{self, Alerts};
+use crate::card;
 use crate::client;
 use crate::config::{data_dir, Config, ICON_BUCKET};
 use crate::connect;
@@ -36,6 +37,7 @@ use crate::login;
 use crate::mascot::{self, Eyes, Look, Mascot, Mood, Outfit, Palette};
 use crate::poller::{log, Poller};
 use crate::prefs;
+use crate::prizes::Shelf;
 use crate::receipt::{Desk, Share};
 use crate::settings::{self, SettingsWindow};
 use crate::snapshot::Snapshot;
@@ -128,6 +130,7 @@ struct App {
     activity: Option<Activity>,
     desk: Desk,
     ledger: Ledger,
+    shelf: Shelf,
     /// The panel that drops from the menu bar item.
     window: Window,
     webview: WebView,
@@ -144,7 +147,9 @@ impl App {
     /// The status item can only be made once the app is running.
     fn start(&mut self, mtm: MainThreadMarker) {
         let snapshot = self.poller.current();
-        let widget = Widget::new(mtm, data_dir(), snapshot.clone(), self.look.clone());
+        let mut widget = Widget::new(mtm, data_dir(), snapshot.clone(), self.look.clone());
+        let room = self.ledger.room(&snapshot, activity::now());
+        widget.receive(snapshot.clone(), room);
 
         login::repair();
         if let Some(app) = login::executable() {
@@ -214,7 +219,7 @@ impl App {
             &self.look,
             &self.outfits,
             self.activity.as_ref(),
-            &self.ledger.today(activity::now()),
+            &self.today(),
         );
         let _ = self.webview.load_html(&html);
     }
@@ -243,6 +248,7 @@ impl App {
             look: &self.look,
             mascots: &self.mascots,
             outfits: &self.outfits,
+            shelf: &self.shelf,
             connected: connect::is_connected(&self.claude_settings),
             outdated: connect::is_connected(&self.claude_settings)
                 && !connect::is_current(&self.claude_settings),
@@ -307,7 +313,9 @@ impl App {
                 }
             }
             "outfit" => {
-                if let Some(outfit) = self.outfits.iter().find(|outfit| outfit.id == id) {
+                if let Some(how) = self.shelf.locked(id) {
+                    self.note = format!("Locked. To win it: {how}.");
+                } else if let Some(outfit) = self.outfits.iter().find(|outfit| outfit.id == id) {
                     self.look.outfit = outfit.clone();
                     prefs::set(&dir, "outfit", id);
                     self.dressed();
@@ -372,6 +380,7 @@ impl App {
                     let _ = proxy.send_event(AppEvent::Updates(updates::check()));
                 });
             }
+            "star" => system::open(updates::REPOSITORY),
             "download" => {
                 if let Some(page) = &self.download {
                     system::open(page);
@@ -412,6 +421,7 @@ impl App {
             }
         }
         self.show_today();
+        let room = self.ledger.room(&snapshot, activity::now());
 
         if refreshed && self.note.starts_with("Checking your usage") {
             self.note = snapshot
@@ -421,7 +431,7 @@ impl App {
             self.show_settings();
         }
         if let Some(widget) = self.widget.as_mut() {
-            widget.update(snapshot);
+            widget.receive(snapshot, room);
         }
     }
 
@@ -448,8 +458,12 @@ impl App {
             // There is one slip, so of tasks that end together the last stays.
             for bill in report.bills.into_iter().filter(|_| wants_receipts()) {
                 let receipt = self.desk.finish(bill);
-                self.ledger.note(&receipt);
-                widget.hand_over(&receipt, self.tray.as_ref().and_then(item_frame));
+                let new = self.ledger.note(&receipt);
+                let prize = new
+                    .then(|| self.shelf.finished(Local::now().date_naive()))
+                    .flatten()
+                    .map(|prize| prize.label);
+                widget.hand_over(&receipt, prize, self.tray.as_ref().and_then(item_frame));
 
                 if receipt.share == Share::Counting {
                     let _ = self.refresh.send(Ask::Receipt);
@@ -457,10 +471,74 @@ impl App {
             }
         }
         self.show_today();
+        self.show_settings();
+    }
+
+    /// The panel has drawn the weekly card, to be copied or saved.
+    fn share(&mut self, how: &str, address: &str) {
+        // Nothing to boast about yet.
+        if self.ledger.days().is_empty() {
+            return;
+        }
+
+        let today = Local::now().date_naive();
+        let outcome = if how == "copy" {
+            card::copy(address).map(|()| None)
+        } else {
+            let folder = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join("Pictures/Claude Tracker");
+
+            card::save(address, &folder, &format!("My week {today}")).map(Some)
+        };
+        let answer = match outcome {
+            Ok(file) => {
+                let prize = self.shelf.shared(today).map(|prize| prize.label);
+
+                // Finder would cover the news of a prize.
+                if let Some(file) = file.as_ref().filter(|_| prize.is_none()) {
+                    system::reveal(file);
+                }
+
+                let words = if file.is_some() {
+                    "Saved in Pictures, in Claude Tracker."
+                } else {
+                    "Copied. Paste it anywhere."
+                };
+
+                json!({"words": words, "prize": prize})
+            }
+            Err(error) => json!({"words": error, "prize": null}),
+        };
+        let _ = self
+            .webview
+            .evaluate_script(&format!("window.shared?.({})", script_json(&answer)));
+        self.show_settings();
+    }
+
+    /// The panel has drawn a receipt, to be copied. No prize is won by it: they
+    /// are for the weekly card.
+    fn copy_receipt(&self, address: &str) {
+        let words = match card::copy(address) {
+            Ok(()) => "Copied. Paste it anywhere.".to_string(),
+            Err(error) => error,
+        };
+        let _ = self.webview.evaluate_script(&format!(
+            "window.receiptCopied?.({})",
+            script_json(&json!(words))
+        ));
+    }
+
+    /// The day's receipts, and how many more tasks fit in the session.
+    fn today(&self) -> Value {
+        let now = activity::now();
+        let mut today = self.ledger.today(now);
+        today["room"] = json!(self.ledger.room(&self.poller.current(), now));
+
+        today
     }
 
     fn show_today(&self) {
-        let today = script_json(&self.ledger.today(activity::now()));
+        let today = script_json(&self.today());
         let _ = self
             .webview
             .evaluate_script(&format!("window.today?.({today})"));
@@ -520,6 +598,7 @@ pub fn run(config: Config) {
     let poller = Poller::new(dir.clone());
     let first = poller.current();
     let ledger = Ledger::load(&dir);
+    let shelf = Shelf::load(&dir, &ledger.days());
     let wardrobe = dir.join("wardrobe");
     let outfits = mascot::outfits(&wardrobe, |why| log(&dir, &why));
     let mascots = mascot::mascots(&wardrobe, |why| log(&dir, &why));
@@ -570,6 +649,7 @@ pub fn run(config: Config) {
         activity: None,
         desk: Desk::default(),
         ledger,
+        shelf,
         window,
         webview,
         tray: None,
@@ -678,7 +758,16 @@ pub fn run(config: Config) {
                     send(&app.webview, &app.poller.current(), false);
                     app.show_today();
                 }
-                _ => {}
+                message => {
+                    if let Some((how, address)) = message
+                        .strip_prefix("card ")
+                        .and_then(|rest| rest.split_once(' '))
+                    {
+                        app.share(how, address);
+                    } else if let Some(address) = message.strip_prefix("receipt ") {
+                        app.copy_receipt(address);
+                    }
+                }
             },
             Event::UserEvent(AppEvent::Settings(message)) => app.change(&message),
             Event::UserEvent(AppEvent::Updates(answer)) => app.update_answer(answer),
@@ -926,6 +1015,11 @@ fn look_json(look: &Look) -> Value {
         "outfit": mascot::safe_id(&look.outfit.id),
         "colour": format!("#{:06X}", look.palette.body),
         "hidesEyes": look.outfit.covers(&look.mascot.eyes(Eyes::Open)),
+        "squares": look
+            .squares(Mood::Done)
+            .iter()
+            .map(|(x, y, rgb)| json!([x, y, format!("#{rgb:06X}")]))
+            .collect::<Vec<_>>(),
     })
 }
 

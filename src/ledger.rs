@@ -8,9 +8,17 @@ use chrono::{DateTime, Local, NaiveDate};
 use serde_json::{json, Value};
 
 use crate::receipt::{duration, Bill, Receipt, Share, Tally};
+use crate::snapshot::Snapshot;
 
 /// How long a receipt is kept, in milliseconds.
 const KEEP: i64 = 31 * 24 * 3600 * 1000;
+/// A usual task is the average of the latest ones, once there are enough.
+const ENOUGH: usize = 5;
+const LATEST: usize = 20;
+/// Past this the week runs out first, and what a task takes of it is not known.
+const WEEK_NEARLY_SPENT: f64 = 90.0;
+/// More tasks than this is not worth a number.
+const PLENTY: usize = 20;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
@@ -143,17 +151,107 @@ impl Ledger {
     }
 
     /// Add a receipt, or replace it if it is the same task with more to say.
-    pub fn note(&mut self, receipt: &Receipt) {
+    /// Returns whether it is a new one.
+    pub fn note(&mut self, receipt: &Receipt) -> bool {
         let entry = Entry::new(receipt);
         let end = entry.end;
         let same = |old: &Entry| old.start == entry.start && old.project == entry.project;
 
-        match self.entries.iter_mut().find(|old| same(old)) {
+        let known = self.entries.iter_mut().find(|old| same(old));
+        let new = known.is_none();
+
+        match known {
             Some(old) => *old = entry,
             None => self.entries.push(entry),
         }
         self.entries.retain(|entry| end - entry.end <= KEEP);
         self.save();
+
+        new
+    }
+
+    /// What a usual task takes of a session, in percent.
+    fn usual(&self) -> Option<f64> {
+        let mut measured: Vec<&Entry> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.percent.is_some())
+            .collect();
+        measured.sort_by_key(|entry| -entry.end);
+        measured.truncate(LATEST);
+
+        let total: f64 = measured.iter().map(|entry| entry.part()).sum();
+
+        (measured.len() >= ENOUGH && total > 0.0).then(|| total / measured.len() as f64)
+    }
+
+    /// How many more usual tasks fit in the session, in words, where that can
+    /// be said.
+    pub fn room(&self, usage: &Snapshot, now: i64) -> Option<String> {
+        let spent = usage.five_hour_percent.filter(|spent| *spent < 100.0)?;
+        let reset = usage
+            .five_hour_resets_at
+            .is_some_and(|at| at.timestamp_millis() <= now);
+        let week_first = usage
+            .seven_day_percent
+            .is_some_and(|week| week >= WEEK_NEARLY_SPENT);
+
+        if usage.is_stale || reset || week_first {
+            return None;
+        }
+
+        Some(match ((100.0 - spent) / self.usual()?) as usize {
+            0 => "Not enough for a usual task".to_string(),
+            1 => "Room for about 1 more task".to_string(),
+            tasks if tasks > PLENTY => format!("Room for {PLENTY}+ more tasks"),
+            tasks => format!("Room for about {tasks} more tasks"),
+        })
+    }
+
+    /// The day of each receipt.
+    pub fn days(&self) -> Vec<NaiveDate> {
+        self.entries
+            .iter()
+            .filter_map(|entry| day(entry.end))
+            .collect()
+    }
+
+    /// The seven days up to `now`, for the weekly card.
+    fn week(&self, now: i64) -> Value {
+        let today = day(now);
+        let first = today.and_then(|day| day.checked_sub_days(chrono::Days::new(6)));
+        let week: Vec<&Entry> = self
+            .entries
+            .iter()
+            .filter(|entry| day(entry.end) >= first && day(entry.end) <= today)
+            .collect();
+        let mut days: Vec<_> = week.iter().map(|entry| day(entry.end)).collect();
+        days.sort_unstable();
+        days.dedup();
+
+        // The project that took the most time.
+        let mut projects: Vec<(&str, i64)> = Vec::new();
+        for entry in &week {
+            let time = entry.end - entry.start;
+
+            match projects.iter_mut().find(|(name, _)| *name == entry.project) {
+                Some((_, total)) => *total += time,
+                None => projects.push((&entry.project, time)),
+            }
+        }
+        let top = projects.iter().max_by_key(|(_, time)| *time);
+        let name = |day: Option<NaiveDate>| day.map(|day| day.format("%-d %b").to_string());
+
+        json!({
+            "from": name(first),
+            "to": name(today),
+            "tasks": week.len(),
+            "time": duration(week.iter().map(|entry| entry.end - entry.start).sum()),
+            "edits": week.iter().map(|entry| entry.edits).sum::<usize>(),
+            "tests": week.iter().map(|entry| entry.tests).sum::<usize>(),
+            "days": days.len(),
+            "top": top.map(|(name, _)| name),
+        })
     }
 
     /// Written aside then renamed, so a crash never loses the month.
@@ -273,6 +371,7 @@ impl Ledger {
             "total": sum(&today).2,
             "projects": projects.into_iter().map(|row| row.2).collect::<Vec<_>>(),
             "receipts": receipts,
+            "week": self.week(now),
         })
     }
 }
@@ -325,7 +424,7 @@ mod tests {
         ledger.note(&receipt(
             "shop",
             now - 24 * 60 * MINUTE,
-            5,
+            6,
             0,
             Share::Percent(50.0),
         ));
@@ -376,11 +475,68 @@ mod tests {
         assert_eq!(today["receipts"][0]["steps"], "2 edits");
         assert_eq!(today["receipts"].as_array().unwrap().len(), 4);
 
+        let week = &today["week"];
+        assert_eq!((&week["tasks"], &week["days"]), (&json!(5), &json!(2)));
+        assert_eq!((&week["edits"], &week["top"]), (&json!(10), &json!("shop")));
+
         // On paper, the whole share and who else was in it.
         let shared = &today["receipts"][1];
         assert_eq!(shared["items"], json!([["Time", "10 min"], ["Edits", "2"]]));
         assert_eq!(shared["total"], json!(["Session", "about 6%"]));
         assert_eq!(shared["note"], "with 1 other task");
+    }
+
+    #[test]
+    fn says_how_many_usual_tasks_are_left() {
+        let dir = std::env::temp_dir().join(format!("claude-room-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ledger = Ledger::load(&dir);
+        let now = noon();
+        let usage = |session: f64, week: f64| Snapshot {
+            five_hour_percent: Some(session),
+            seven_day_percent: Some(week),
+            is_stale: false,
+            ..Snapshot::unavailable("")
+        };
+        let mut finish = |ago: i64, others: usize, share: Share| {
+            ledger.note(&receipt("shop", now - ago * MINUTE, 5, others, share));
+        };
+
+        // Four tasks are too few, and one without a share does not count.
+        for (ago, percent) in [(50, 4.0), (40, 8.0), (30, 12.0), (20, 8.0)] {
+            finish(ago, 0, Share::Percent(percent));
+        }
+        finish(15, 0, Share::Unknown);
+        assert_eq!(ledger.room(&usage(62.0, 30.0), now), None);
+
+        // Half of 16% is its own, so the usual task is 8%.
+        ledger.note(&receipt("shop", now, 5, 1, Share::Percent(16.0)));
+        let room = |session, week| ledger.room(&usage(session, week), now);
+        assert_eq!(
+            room(62.0, 30.0).as_deref(),
+            Some("Room for about 4 more tasks")
+        );
+        assert_eq!(
+            room(90.0, 30.0).as_deref(),
+            Some("Room for about 1 more task")
+        );
+        assert_eq!(
+            room(95.0, 30.0).as_deref(),
+            Some("Not enough for a usual task")
+        );
+
+        // The limit is reached, the week is nearly gone, or the reading is old.
+        assert_eq!(room(100.0, 30.0), None);
+        assert_eq!(room(62.0, 95.0), None);
+        assert_eq!(
+            ledger.room(&usage(62.0, 30.0).mark_stale("offline"), now),
+            None
+        );
+        let reset = Snapshot {
+            five_hour_resets_at: DateTime::from_timestamp_millis(now - 1),
+            ..usage(62.0, 30.0)
+        };
+        assert_eq!(ledger.room(&reset, now), None);
     }
 
     #[test]

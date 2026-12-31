@@ -1,0 +1,35 @@
+# The horn shimmers.
+name = Unicorn
+top = -2
+H = #FFE08A
+D = #E0A92E
+W = #FFFFFF
+E = #F29BBE
+P = #F27BB0
+V = #A97BE0
+B = #6FB7F0
+M = #5CCFB0
+
+.......HH.......
+...W...DH...W...
+...WW..HD..WW...
+...WEW.DH.WEW...
+..PPPPVVVVPPPP..
+.PPP..VBBV..PPP.
+.PV....BB....VP.
+.VV..........VV.
+.VB.EE....EE.BV.
+.BB..........BB.
+..M..........M..
+---
+.......DD.......
+...W...HD...W...
+...WW..DH..WW...
+...WEW.HD.WEW...
+..PPPPVVVVPPPP..
+.PPP..VBBV..PPP.
+.PV....BB....VP.
+.VV..........VV.
+.VB.EE....EE.BV.
+.BB..........BB.
+..M..........M..
